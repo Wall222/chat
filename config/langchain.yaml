@@ -1,0 +1,12 @@
+llm:
+  model: deepseek-chat
+  temperature: 0.7
+  maxTokens: 2048
+retrieval:
+  enabled: false
+  topK: 4
+tools:
+  enabled: false
+features:
+  stream: true
+  batch: true
