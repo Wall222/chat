@@ -22,5 +22,6 @@
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  /* 使用 layout.tsx 注入的 Geist 变量，与 Tailwind 的 --font-sans 保持同一字体。 */
+  font-family: var(--font-sans), system-ui, -apple-system, "Segoe UI", sans-serif;
 }

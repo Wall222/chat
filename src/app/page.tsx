@@ -1,69 +1,95 @@
-import Image from "next/image";
+"use client";
 
+import Link from "next/link";
+import { useAuth } from "@/lib/auth-context";
+
+/**
+ * 首页：核心功能的入口导航。
+ *
+ * 用「功能卡片」而不是自动跳转，是为了让使用者（尤其是教学场景）一眼看到
+ * 当前前端覆盖了哪些能力，并能自由选择先体验哪一个。
+ * 这是一个客户端组件，因为要根据登录态显示不同的提示文案。
+ */
 export default function Home() {
+  const { user, ready } = useAuth();
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
+    <div className="mx-auto w-full max-w-4xl px-4 py-12">
+      <h1 className="text-2xl font-semibold tracking-tight">Autix Chat</h1>
+      <p className="mt-2 max-w-2xl text-sm text-neutral-500 dark:text-neutral-400">
+        基于 NestJS + LangChain 的后端能力演示前端。当前覆盖核心产品功能：
+        多轮会话聊天、需求结构化抽取与 AI UI 交互协议。
+      </p>
+
+      <p className="mt-4 text-sm">
+        {!ready ? (
+          <span className="text-neutral-400">正在恢复登录状态…</span>
+        ) : user ? (
+          <span className="text-neutral-600 dark:text-neutral-400">
+            已登录：<span className="font-medium">{user.username}</span>
+          </span>
+        ) : (
+          <span className="text-neutral-500 dark:text-neutral-400">
+            当前未登录。会话功能需要登录，
+            <Link
+              href="/login"
+              className="text-indigo-600 hover:underline dark:text-indigo-400"
+            >
+              点此登录
+            </Link>
+            。
+          </span>
+        )}
+      </p>
+
+      <div className="mt-8 grid gap-4 sm:grid-cols-2">
+        <FeatureCard
+          href="/chat"
+          title="会话聊天"
+          description="创建会话并与助手多轮对话，历史消息持久化到 PostgreSQL，刷新或换设备都不丢。"
+          action="进入会话"
         />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
+        <FeatureCard
+          href="/requirement"
+          title="需求结构化抽取"
+          description="输入一段自然语言需求，抽取其中的动作、约束与实体，无需登录即可体验。"
+          action="开始抽取"
+        />
+        <FeatureCard
+          href="/chat"
+          title="AI UI 交互协议"
+          description="模型返回结构化 UI 组件（选择、表单、确认、卡片、步骤、表格），前端动态渲染并把用户操作回传以推进流程。该能力已并入会话页右侧面板。"
+          action="进入会话"
+        />
+      </div>
     </div>
+  );
+}
+
+/** 首页功能入口卡片。 */
+function FeatureCard({
+  href,
+  title,
+  description,
+  action,
+}: {
+  href: string;
+  title: string;
+  description: string;
+  action: string;
+}) {
+  return (
+    <Link
+      href={href}
+      className="group flex flex-col rounded-xl border border-neutral-200 bg-white p-5 transition-colors hover:border-indigo-400 dark:border-neutral-800 dark:bg-neutral-900 dark:hover:border-indigo-600"
+    >
+      <h2 className="text-base font-semibold">{title}</h2>
+      <p className="mt-2 flex-1 text-sm text-neutral-500 dark:text-neutral-400">
+        {description}
+      </p>
+      <span className="mt-4 text-sm font-medium text-indigo-600 group-hover:underline dark:text-indigo-400">
+        {action} →
+      </span>
+    </Link>
   );
 }
