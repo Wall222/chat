@@ -1,0 +1,444 @@
+import { Injectable } from '@nestjs/common';
+import type {
+  AIUIResponse,
+  RequirementFlowStage,
+  UIAction,
+  UIActionButtonsComponent,
+  UIConfirmationComponent,
+  UIFormComponent,
+  UISelectionComponent,
+  UIStepsComponent,
+  UITableComponent,
+} from './ui-types.js';
+
+/**
+ * UIFlowService —— 需求分析流程的「确定性状态机」。
+ *
+ * 与 UIResponseService 的分工：
+ *   - UIResponseService 把输入交给**模型**，由模型自由决定返回什么组件（概率性、灵活）；
+ *   - 本服务完全**不调用模型**，只依据「当前阶段 + 用户操作」决定下一步（确定性、可预测）。
+ *
+ * 为什么要有这层确定性逻辑？
+ *   流程类交互（选类型 → 填详情 → 确认 → 提交）的跳转规则是固定的，
+ *   交给模型反而会出现「该确认时又给表单」「漏掉进度条」等不稳定行为。
+ *   把固定部分收敛成状态机，模型只负责自然语言与自由场景，系统整体才可控、可测试。
+ *
+ * ⚠️ 会话状态目前存在**进程内存**里（Map）。
+ *   这与 DbChatMessageHistory 用数据库持久化历史的取舍不同：
+ *   这里是「流程中的临时状态」，进程重启即丢失、多实例间也不共享，
+ *   适合教学演示。生产环境应替换为 Redis 或数据库，并给状态加过期时间。
+ */
+
+/** 状态机内部维护的单个会话状态。 */
+interface RequirementSessionState {
+  stage: RequirementFlowStage;
+  /** 用户在 selection 组件里选择的需求类型 value。 */
+  requirementType?: string;
+  /** 对应的展示文案，便于回显。 */
+  requirementTypeLabel?: string;
+  /** 用户在 form 组件里填写的详情（字段名 → 值）。 */
+  details?: Record<string, string | number>;
+}
+
+/**
+ * 需求分析流程的固定步骤。
+ * 抽成常量是为了让「进度条」与「状态机」共用同一份定义——
+ * 无论哪个阶段渲染 steps，步骤名称与顺序都不会出现两处不一致。
+ */
+const REQUIREMENT_STEPS = [
+  { key: 'submit', title: '提交需求' },
+  { key: 'analyze', title: '需求分析' },
+  { key: 'review', title: '需求评审' },
+  { key: 'schedule', title: '排期开发' },
+] as const;
+
+/** 需求类型的候选值（与 selection 组件的 value 一一对应）。 */
+const REQUIREMENT_TYPE_OPTIONS = [
+  { value: 'feature', label: '新功能需求', description: '增加全新的业务功能' },
+  {
+    value: 'improvement',
+    label: '功能优化',
+    description: '改进已有功能的体验或性能',
+  },
+  {
+    value: 'bugfix',
+    label: '缺陷修复',
+    description: '修复线上或测试环境的问题',
+  },
+  {
+    value: 'refactor',
+    label: '技术重构',
+    description: '不改变外部行为的技术改造',
+  },
+] as const;
+
+@Injectable()
+export class UIFlowService {
+  /** 会话状态表：sessionId → 流程状态。 */
+  private readonly sessions = new Map<string, RequirementSessionState>();
+
+  /**
+   * 处理一次 UI 操作，推进状态机并返回下一步该渲染的内容。
+   *
+   * @param sessionId 会话标识，用于定位该用户当前的流程状态。
+   * @param action    用户在 UI 上产生的操作（选择 / 提交表单 / 确认 / 点按钮 / 输入文本）。
+   */
+  handleAction(sessionId: string, action: UIAction): AIUIResponse {
+    // 取状态，缺省视为 idle：这样「从未调用过 chat 的会话直接提交表单」也不会崩，
+    // 而是被当作 idle 阶段处理（见各处理函数的容错分支）。
+    const state = this.getState(sessionId);
+
+    // 按 action.type 分发：UIAction 是可辨识联合，TS 会在每个分支里把 action 收窄到具体类型。
+    switch (action.type) {
+      case 'selection':
+        return this.onSelection(sessionId, state, action);
+      case 'form':
+        return this.onFormSubmit(sessionId, state, action);
+      case 'confirmation':
+        return this.onConfirmation(sessionId, state, action);
+      case 'action_buttons':
+        return this.onActionButton(sessionId, state, action);
+      case 'text':
+        // 自由文本不改变阶段，只把当前阶段对应的组件重新渲染一遍，
+        // 起到「引导用户回到流程正轨」的作用。
+        return this.renderStage(state);
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // 各操作的确定性处理
+  // ------------------------------------------------------------------------
+
+  /** 用户选择了需求类型 → 进入「收集详情」阶段，返回表单 + 进度条。 */
+  private onSelection(
+    sessionId: string,
+    state: RequirementSessionState,
+    action: Extract<UIAction, { type: 'selection' }>,
+  ): AIUIResponse {
+    // 约定单选取第一个值；即便客户端多传，也只认首个，保证状态唯一。
+    const value = action.values[0] ?? '';
+    const option = REQUIREMENT_TYPE_OPTIONS.find(
+      (item) => item.value === value,
+    );
+    const nextState: RequirementSessionState = {
+      ...state,
+      stage: 'collecting_details',
+      requirementType: value,
+      requirementTypeLabel: option?.label ?? value,
+    };
+    this.sessions.set(sessionId, nextState);
+
+    return {
+      message: `已选择需求类型「${nextState.requirementTypeLabel}」，请补充需求详情。`,
+      // 进度条放前面让用户先看到所处阶段，再看到要填的表单。
+      components: [this.buildSteps(0), this.buildDetailsForm(nextState)],
+    };
+  }
+
+  /** 用户提交了详情表单 → 进入「等待确认」阶段，返回 confirmation + steps。 */
+  private onFormSubmit(
+    sessionId: string,
+    state: RequirementSessionState,
+    action: Extract<UIAction, { type: 'form' }>,
+  ): AIUIResponse {
+    const nextState: RequirementSessionState = {
+      ...state,
+      stage: 'confirming',
+      details: action.values,
+    };
+    this.sessions.set(sessionId, nextState);
+
+    return {
+      message: '请核对以下信息，确认无误后提交需求分析。',
+      // 测试期望：此处应返回 confirmation 组件 + steps 组件。
+      components: [this.buildConfirmation(nextState), this.buildSteps(0)],
+    };
+  }
+
+  /** 用户在确认框上点了确认 / 取消。 */
+  private onConfirmation(
+    sessionId: string,
+    state: RequirementSessionState,
+    action: Extract<UIAction, { type: 'confirmation' }>,
+  ): AIUIResponse {
+    // 未确认（点了取消）→ 退回详情阶段，允许继续修改。
+    if (!action.confirmed) {
+      const nextState: RequirementSessionState = {
+        ...state,
+        stage: 'collecting_details',
+      };
+      this.sessions.set(sessionId, nextState);
+
+      return {
+        message: '已取消提交，你可以继续修改需求详情。',
+        components: [this.buildSteps(0), this.buildDetailsForm(nextState)],
+      };
+    }
+
+    // 已确认 → 本次提交流程走完，流程推进到「需求分析」阶段。
+    const nextState: RequirementSessionState = {
+      ...state,
+      stage: 'completed',
+    };
+    this.sessions.set(sessionId, nextState);
+
+    return {
+      message: '需求已提交，正在进入需求分析阶段。',
+      // current = 1：第一步「提交需求」已完成，「需求分析」成为当前步骤。
+      components: [this.buildSteps(1), this.buildCompletionActions()],
+    };
+  }
+
+  /** 用户点击了操作按钮。 */
+  private onActionButton(
+    sessionId: string,
+    state: RequirementSessionState,
+    action: Extract<UIAction, { type: 'action_buttons' }>,
+  ): AIUIResponse {
+    switch (action.value) {
+      case 'view_list':
+        return {
+          message: '这是最近提交的需求列表。',
+          components: [this.buildRequirementTable(state)],
+        };
+
+      case 'create_another':
+        // 重置回 idle，重新走一遍提交流程。
+        this.sessions.set(sessionId, { stage: 'idle' });
+        return {
+          message: '好的，请选择新需求的类型。',
+          components: [this.buildTypeSelection()],
+        };
+
+      default:
+        // 未知动作值：不改变状态，只回一段文本提示，避免状态机被非法输入带偏。
+        return {
+          message: `暂不支持的操作：${action.value}`,
+          components: [{ type: 'text', content: '请从界面提供的按钮中选择。' }],
+        };
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // 组件构造（把「数据 → UI 组件」的映射收敛在这里，处理函数只关心状态流转）
+  // ------------------------------------------------------------------------
+
+  /** 依据当前阶段，重新渲染该阶段对应的组件。 */
+  private renderStage(state: RequirementSessionState): AIUIResponse {
+    switch (state.stage) {
+      case 'idle':
+        return {
+          message: '请先选择需求类型。',
+          components: [this.buildTypeSelection()],
+        };
+      case 'collecting_details':
+        return {
+          message: '请补充需求详情。',
+          components: [this.buildSteps(0), this.buildDetailsForm(state)],
+        };
+      case 'confirming':
+        return {
+          message: '请确认后再提交。',
+          components: [this.buildConfirmation(state), this.buildSteps(0)],
+        };
+      case 'completed':
+        return {
+          message: '需求已提交，正在进入需求分析阶段。',
+          components: [this.buildSteps(1), this.buildCompletionActions()],
+        };
+    }
+  }
+
+  /** 需求类型选择卡片。 */
+  private buildTypeSelection(): UISelectionComponent {
+    return {
+      type: 'selection',
+      id: 'requirement-type',
+      title: '请选择需求类型',
+      description: '不同类型对应不同的后续处理流程',
+      multiple: false,
+      options: REQUIREMENT_TYPE_OPTIONS.map((option) => ({
+        value: option.value,
+        label: option.label,
+        description: option.description,
+      })),
+      submitLabel: '下一步',
+    };
+  }
+
+  /** 需求详情表单，覆盖 input / select / textarea / date / number 五种字段类型。 */
+  private buildDetailsForm(state: RequirementSessionState): UIFormComponent {
+    return {
+      type: 'form',
+      id: 'requirement-details',
+      title: '需求详情',
+      description: `需求类型：${state.requirementTypeLabel ?? '未选择'}`,
+      submitLabel: '提交需求分析',
+      fields: [
+        {
+          name: 'title',
+          label: '需求标题',
+          type: 'input',
+          required: true,
+          placeholder: '用一句话概括需求',
+        },
+        {
+          name: 'priority',
+          label: '优先级',
+          type: 'select',
+          required: true,
+          options: [
+            { value: 'P0', label: 'P0 - 最高' },
+            { value: 'P1', label: 'P1 - 高' },
+            { value: 'P2', label: 'P2 - 中' },
+            { value: 'P3', label: 'P3 - 低' },
+          ],
+        },
+        {
+          name: 'expectedDate',
+          label: '期望上线日期',
+          type: 'date',
+          required: true,
+        },
+        {
+          name: 'description',
+          label: '需求描述',
+          type: 'textarea',
+          required: true,
+          placeholder: '描述业务背景、目标与验收标准',
+        },
+        {
+          name: 'scope',
+          label: '影响范围',
+          type: 'textarea',
+          placeholder: '涉及哪些模块 / 用户角色',
+        },
+        {
+          name: 'estimatedUsers',
+          label: '预估影响用户数',
+          type: 'number',
+          min: 0,
+          helperText: '用于评估影响面与优先级',
+        },
+      ],
+    };
+  }
+
+  /** 提交前的确认对话框，摘要取自用户填写的详情。 */
+  private buildConfirmation(
+    state: RequirementSessionState,
+  ): UIConfirmationComponent {
+    const details = state.details ?? {};
+
+    return {
+      type: 'confirmation',
+      id: 'submit-analysis',
+      title: '确认提交需求分析',
+      summary: `即将提交「${details.title ?? '未命名需求'}」进行需求分析。`,
+      // 只列出「值得让用户再核对一眼」的字段，而不是把整个表单原样搬过来。
+      details: [
+        { label: '需求类型', value: state.requirementTypeLabel ?? '未选择' },
+        { label: '需求标题', value: String(details.title ?? '待补充') },
+        { label: '优先级', value: String(details.priority ?? '待补充') },
+        { label: '期望上线', value: String(details.expectedDate ?? '待补充') },
+        {
+          label: '预估影响用户数',
+          value: String(details.estimatedUsers ?? '待补充'),
+        },
+      ],
+      confirmLabel: '确认提交',
+      cancelLabel: '返回修改',
+    };
+  }
+
+  /**
+   * 构造进度条组件。
+   * @param current 当前步骤下标（0 基）。小于它的步骤标 done，等于它的标 current，其余 pending。
+   */
+  private buildSteps(current: number): UIStepsComponent {
+    return {
+      type: 'steps',
+      id: 'requirement-progress',
+      title: '需求分析流程',
+      current,
+      steps: REQUIREMENT_STEPS.map((step, index) => ({
+        key: step.key,
+        title: step.title,
+        status:
+          index < current ? 'done' : index === current ? 'current' : 'pending',
+      })),
+    };
+  }
+
+  /** 流程完成后的下一步动作按钮组。 */
+  private buildCompletionActions(): UIActionButtonsComponent {
+    return {
+      type: 'action_buttons',
+      id: 'requirement-next-actions',
+      title: '接下来',
+      buttons: [
+        { value: 'view_list', label: '查看需求列表', style: 'primary' },
+        { value: 'create_another', label: '再提一个需求' },
+      ],
+    };
+  }
+
+  /**
+   * 需求列表表格。
+   * 演示环境没有真实的持久化需求库，因此除当前会话这条数据外，其余为示例数据，
+   * 目的是展示 table 组件如何批量承载结构化数据。
+   */
+  private buildRequirementTable(
+    state: RequirementSessionState,
+  ): UITableComponent {
+    const details = state.details ?? {};
+
+    const currentRow =
+      state.stage === 'completed'
+        ? [
+            {
+              code: 'REQ-20240315-001',
+              title: String(details.title ?? '未命名需求'),
+              type: state.requirementTypeLabel ?? '未选择',
+              priority: String(details.priority ?? '-'),
+              status: '需求分析中',
+            },
+          ]
+        : [];
+
+    return {
+      type: 'table',
+      id: 'requirement-list',
+      title: '需求列表',
+      columns: [
+        { key: 'code', header: '需求编号' },
+        { key: 'title', header: '标题' },
+        { key: 'type', header: '类型' },
+        { key: 'priority', header: '优先级' },
+        { key: 'status', header: '状态' },
+      ],
+      rows: [
+        ...currentRow,
+        {
+          code: 'REQ-20240310-007',
+          title: '支持手机号登录',
+          type: '新功能需求',
+          priority: 'P1',
+          status: '需求评审',
+        },
+        {
+          code: 'REQ-20240308-003',
+          title: '优化订单列表加载速度',
+          type: '功能优化',
+          priority: 'P2',
+          status: '排期开发',
+        },
+      ],
+    };
+  }
+
+  /** 读取会话状态，缺省返回 idle。 */
+  private getState(sessionId: string): RequirementSessionState {
+    return this.sessions.get(sessionId) ?? { stage: 'idle' };
+  }
+}

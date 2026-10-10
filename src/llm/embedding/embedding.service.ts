@@ -1,6 +1,7 @@
-import { Embeddings, type EmbeddingsParams } from '@langchain/core/embeddings';
+import { Embeddings } from '@langchain/core/embeddings';
 import { Injectable, Logger } from '@nestjs/common';
 import {
+  env,
   pipeline,
   type FeatureExtractionPipeline,
 } from '@xenova/transformers';
@@ -16,6 +17,20 @@ import {
  * 之后缓存到 node_modules 下的 .cache 目录（已被 git 忽略），不再重复下载。
  */
 export const EMBEDDING_MODEL = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2';
+
+/**
+ * 模型权重的下载源（默认 HuggingFace 官方是 https://huggingface.co/）。
+ *
+ * 为什么换掉默认源？
+ * 权重托管在 HuggingFace 上，国内网络直连时常超时或直接 ConnectionRefused，
+ * 表现为调用 /api/embedding/* 时 500。hf-mirror.com 是完整镜像，
+ * 目录结构与官网一致，因此只需替换主机名，remotePathTemplate 保持默认即可。
+ *
+ * 为什么用「环境变量优先、镜像兜底」的写法？
+ * 下载源属于环境相关配置而非业务逻辑：换机器/换网络时不该改代码。
+ * 需要切回官方源或换成自建镜像时，设置 HF_ENDPOINT 即可覆盖。
+ */
+const HF_HOST = process.env.HF_ENDPOINT ?? 'https://hf-mirror.com/';
 
 /**
  * 句向量维度。本模型输出 384 维——这是模型结构决定的常量，写出来是为了让调用方
@@ -58,10 +73,20 @@ export class EmbeddingService extends Embeddings {
    */
   private extractorPromise?: Promise<FeatureExtractionPipeline>;
 
-  constructor(params: EmbeddingsParams = {}) {
+  /**
+   * 这里刻意写成**无参**构造函数，而不是 `constructor(params: EmbeddingsParams = {})`。
+   *
+   * 为什么？因为 NestJS 靠「编译后留在类上的 design:paramtypes 元数据」来决定要注入什么。
+   * EmbeddingsParams 是**接口（纯类型）**，运行时不存在，TS 只能把它擦除成 Object，
+   * 于是元数据变成 `[Object]`，Nest 便误以为「这个服务需要注入一个叫 Object 的依赖」，
+   * 启动时报 UnknownDependenciesException。写成无参后 paramtypes 为空，Nest 不再尝试解析。
+   *
+   * 代价是不能从外部传 EmbeddingsParams；本项目不需要配置它，所以显式传空对象给父类即可。
+   */
+  constructor() {
     // 父类 Embeddings 需要一个 EmbeddingsParams（并发上限、重试、回调等）；
-    // 这里不特殊配置，用默认值即可，但必须显式传给 super。
-    super(params);
+    // 这里不特殊配置，用默认值即可，但必须显式调用 super。
+    super({});
   }
 
   /**
@@ -107,14 +132,25 @@ export class EmbeddingService extends Embeddings {
 
   /** 拿到（可能正在加载的）推理管道。 */
   private getExtractor(): Promise<FeatureExtractionPipeline> {
-    this.extractorPromise ??= this.loadExtractor();
+    this.extractorPromise ??= this.loadExtractor().catch((error: unknown) => {
+      // 与 VectorStoreService 同理：加载失败（例如首次下载时网络抖动）后必须清空缓存，
+      // 否则这个「已经 rejected 的 Promise」会被后续所有请求复用，
+      // 等于把一次瞬时故障变成永久故障，只能重启进程才能恢复。
+      this.extractorPromise = undefined;
+      throw error;
+    });
+
     return this.extractorPromise;
   }
 
   /** 真正加载模型：pipeline 会根据任务类型装配 tokenizer + onnx 模型。 */
   private async loadExtractor(): Promise<FeatureExtractionPipeline> {
+    // env 是 @xenova/transformers 暴露的全局配置单例，必须在 pipeline() 之前赋值：
+    // pipeline 内部会立刻用 remoteHost + remotePathTemplate 拼出下载地址并开始拉取。
+    env.remoteHost = HF_HOST;
+
     this.logger.log(
-      `首次加载本地嵌入模型 ${EMBEDDING_MODEL}（首次需下载权重，请稍候）`,
+      `首次加载本地嵌入模型 ${EMBEDDING_MODEL}（来源 ${HF_HOST}，首次需下载权重，请稍候）`,
     );
 
     const extractor = await pipeline('feature-extraction', EMBEDDING_MODEL);

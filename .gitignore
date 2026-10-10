@@ -49,6 +49,9 @@ lerna-debug.log*
 .temp
 .tmp
 
+# 上传的文档物理文件（运行时数据，不入库）
+/uploads
+
 # Runtime data
 pids
 *.pid
