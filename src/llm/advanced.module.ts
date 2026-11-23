@@ -1,8 +1,11 @@
 import { Module } from '@nestjs/common';
 import type { ChatOpenAI } from '@langchain/openai';
+import { McpModule } from '../mcp/mcp.module.js';
 import { LlmModule } from './llm.module.js';
 import { CHAT_MODEL } from './llm.service.js';
 import { createSubAgents, SUB_AGENTS } from './agents/sub-agents.js';
+import { DeepAnalysisService } from './agents/deep-analysis.service.js';
+import { ExpertAnalysisService } from './agents/expert-analysis.service.js';
 import { OrchestratorService } from './agents/orchestrator.service.js';
 import { RunnableMemoryService } from './memory/runnable-memory.service.js';
 import { FilesystemService } from './filesystem/filesystem.service.js';
@@ -39,7 +42,9 @@ import {
 @Module({
   // 模型（CHAT_MODEL）与配置（LANGCHAIN_CONFIG）属于基础能力，由 LlmModule 提供并导出，
   // 本模块通过 import 复用同一批单例，而不是自己再建一份。
-  imports: [LlmModule],
+  // McpModule 负责「启动 MCP Server 子进程 → 桥接为 LangChain 工具」，
+  // 并导出 MCP_TOOLS 供 OrchestratorService 注入后挂到分析子图上。
+  imports: [LlmModule, McpModule],
   controllers: [
     MemoryController,
     FilesystemController,
@@ -60,6 +65,12 @@ import {
     // 因此这里两个都要在 providers 里，且顺序无关（容器会处理依赖排序）。
     EmbeddingService,
     VectorStoreService,
+    // Deep Agent 执行器：构造时编译一次图，OrchestratorService 通过构造函数注入，
+    // 只在 config.features.deepAnalysis=true 时把 analysisStep 交给它。
+    DeepAnalysisService,
+    // 多专家执行器：构造时编译一次 Supervisor 子图，仅在
+    // config.features.deepAnalysis=false 且 expertAnalysis=true 时接管 analysisStep。
+    ExpertAnalysisService,
     OrchestratorService,
   ],
   exports: [

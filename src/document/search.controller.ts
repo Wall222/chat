@@ -45,4 +45,27 @@ export class SearchController {
       body?.topK,
     );
   }
+
+  /**
+   * POST /api/search/hybrid
+   * body: { query: string, topK?: number }
+   *
+   * 与 POST /api/search 的差异：按 retrieval.mode 走多路召回/重排，
+   * 结果的 score 仍是余弦相似度（可能为 null），并附带来源与可溯源字段。
+   * 完整诊断只在服务端日志/评测使用，不通过公开接口返回。
+   */
+  @Post('hybrid')
+  @HttpCode(HttpStatus.OK)
+  async hybrid(
+    @CurrentUser() userId: string,
+    @Body() body: { query?: string; topK?: number },
+  ) {
+    const result = await this.searchService.search(
+      body?.query ?? '',
+      userId,
+      body?.topK,
+    );
+
+    return result.documents;
+  }
 }

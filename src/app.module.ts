@@ -13,6 +13,24 @@ import { SseModule } from './sse/sse.module.js';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
+/**
+ * Observe 遥测只在显式配置凭证时启用。
+ *
+ * 旧写法把 appKey/appSecret 写成占位符，模块虽然注册了却永远上报失败；
+ * 这里改为环境变量驱动：没有凭证就完全不注册（也不在 main.ts 挂 instrument），
+ * 避免“看似接了可观测、实际没有任何数据”的假接入。
+ */
+const observeAppKey = process.env.OBSERVE_APP_KEY?.trim();
+const observeAppSecret = process.env.OBSERVE_APP_SECRET?.trim();
+const observeOptions =
+  observeAppKey && observeAppSecret
+    ? {
+        appKey: observeAppKey,
+        appSecret: observeAppSecret,
+        serviceId: process.env.OBSERVE_SERVICE_ID?.trim() || 'chat',
+      }
+    : null;
+
 @Module({
   imports: [
     // 定时任务调度器：全局只需 forRoot() 注册一次，
@@ -43,11 +61,8 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     SseModule,
     // Distributed tracing, auto-correlated logs, request/job metrics, error
     // telemetry, alarms, and more — out of the box. Sign up at https://observe.nestjs.com
-    ObserveModule.forRoot({
-      appKey: 'YOUR_APP_KEY',
-      appSecret: 'YOUR_APP_SECRET',
-      serviceId: 'chat',
-    }),
+    // 只有配置了 OBSERVE_APP_KEY / OBSERVE_APP_SECRET 才注册，避免占位符假接入。
+    ...(observeOptions ? [ObserveModule.forRoot(observeOptions)] : []),
   ],
   controllers: [AppController],
   providers: [AppService],

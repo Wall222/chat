@@ -6,6 +6,7 @@ import type { TaskStatus } from '../generated/prisma/enums.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { SseService } from '../sse/sse.service.js';
 import { DocumentEmbeddingService } from './embedding.service.js';
+import { analyzeLexical } from './lexical-tokenizer.js';
 import { extractText } from './parsers/parser.factory.js';
 import { toVectorLiteral } from './vector.util.js';
 
@@ -201,12 +202,19 @@ export class ChunkService {
 
       for (let index = 0; index < chunks.length; index += 1) {
         const literal = toVectorLiteral(vectors[index]);
+        // 词法与向量在同一事务内写入：新文档从诞生起就具备混合检索所需的全部字段，
+        // 不需要等回填任务补齐。分词算法版本一并落库，便于回填任务判断是否过期。
+        const lexical = analyzeLexical(chunks[index]);
 
         // embedding 列是 pgvector 的 vector 类型，Prisma Client 无法直接写入
         //（schema 中是 Unsupported），因此走原生 SQL，并用 ::vector 做类型转换。
         await tx.$executeRaw`
-          INSERT INTO "document_chunks" ("id", "documentId", "content", "chunkIndex", "embedding")
-          VALUES (${randomUUID()}, ${documentId}, ${chunks[index]}, ${index}, ${literal}::vector)
+          INSERT INTO "document_chunks"
+            ("id", "documentId", "content", "chunkIndex", "embedding", "lexicalText", "lexicalVersion", "exactTokens")
+          VALUES (
+            ${randomUUID()}, ${documentId}, ${chunks[index]}, ${index}, ${literal}::vector,
+            ${lexical.lexicalText}, ${lexical.version}, ${lexical.exactTokens}::text[]
+          )
         `;
       }
 

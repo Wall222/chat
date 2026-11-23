@@ -3,8 +3,11 @@ import { AuthModule } from '../auth/auth.module.js';
 import { DocumentModule } from '../document/document.module.js';
 import { AdvancedAnalysisService } from '../llm/advanced-analysis.service.js';
 import { AdvancedModule } from '../llm/advanced.module.js';
+import { LlmModule } from '../llm/llm.module.js';
+import { AnalysisRunService } from '../llm/observability/analysis-run.service.js';
 import { MessageModule } from '../message/message.module.js';
 import { ConversationController } from './conversation.controller.js';
+import { ConversationInteractionService } from './conversation-interaction.service.js';
 import { ConversationService } from './conversation.service.js';
 
 /**
@@ -24,9 +27,23 @@ import { ConversationService } from './conversation.service.js';
  * 把「组装点」下移到会话模块，既避免循环，也贴合事实：会话聊天正是这套能力的业务入口。
  */
 @Module({
-  imports: [AuthModule, AdvancedModule, DocumentModule, MessageModule],
+  // LlmModule 直接 import：UIFlowService（交互状态机）在 LlmModule 中提供并导出，
+  // 而 AdvancedModule 不转发该 provider，因此这里需要显式引入才能注入。
+  imports: [
+    AuthModule,
+    AdvancedModule,
+    DocumentModule,
+    LlmModule,
+    MessageModule,
+  ],
   controllers: [ConversationController],
-  providers: [ConversationService, AdvancedAnalysisService],
+  providers: [
+    ConversationService,
+    AdvancedAnalysisService,
+    ConversationInteractionService,
+    // 分析运行记录（审计/回放）：PrismaModule 是全局模块，这里直接注册即可。
+    AnalysisRunService,
+  ],
   exports: [ConversationService],
 })
 export class ConversationModule {}

@@ -1,13 +1,16 @@
-import { Injectable } from '@nestjs/common';
-import { AIMessage, type BaseMessage } from '@langchain/core/messages';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { AIMessage, HumanMessage, SystemMessage, type BaseMessage } from '@langchain/core/messages';
+import type { ChatOpenAI } from '@langchain/openai';
 import {
   OrchestratorService,
   type AgentName,
+  type OrchestratorError,
   type OrchestratorFallback,
   type OrchestratorResult,
   type OrchestratorStatus,
   type OrchestratorStep,
 } from './agents/orchestrator.service.js';
+import type { AnalysisStreamSink } from './streaming.js';
 import {
   SearchService,
   type SearchResult,
@@ -15,15 +18,36 @@ import {
 import type { AnalysisIntent } from './graph/requirement-analysis-graph.js';
 import { DbChatMessageHistory } from '../message/db-chat-history.js';
 import { MessageService } from '../message/message.service.js';
+import { MessageRole, Prisma } from '../generated/prisma/client.js';
+import { UIFlowService } from './ui-protocol/ui-flow.service.js';
+import type { UIResponse } from './ui-protocol/ui-types.js';
+import {
+  compressConversation,
+  type SummaryModel,
+} from './context/conversation-compressor.js';
+import { trimMessagesForContext } from './context/message-trimmer.js';
+import { CHAT_MODEL, LANGCHAIN_CONFIG } from './llm.service.js';
+import type { LangChainConfig } from '../config/load-langchain-config.js';
+import { AnalysisRunService } from './observability/analysis-run.service.js';
 
 /**
- * 默认检索条数。
+ * 默认检索条数（仅作注释参考）。
  *
- * 为什么是 3 而不是「多一点更保险」？检索上下文会原样拼进每一次 Agent 调用，
- * 条数越多 token 越贵，还会把不相关的片段当成噪声喂给模型。
- * topK=3 是「够用且可控」的工程折中，需要时可再调。
+ * 实际条数来自 config.retrieval.topK；硬编码常量已被移除，
+ * 避免「YAML 改了 topK、会话仍用 3」这种配置与实际不一致。
  */
-const RETRIEVAL_TOP_K = 3;
+
+/**
+ * 上下文预算：先裁剪条数，再把更早的消息压成摘要。
+ *
+ * 为什么不能全量拼历史？每轮都会把历史原样带进 Agent 输入，长对话的输入 token
+ * 会随轮次线性增长，既贵又容易让模型迷失重点。
+ *   1) 裁剪只保留最近 20 条（零成本，直接遗忘更早内容）；
+ *   2) 压缩在「仍超过 10 条」时把更早的 10 条总结成一条摘要（一次模型调用）。
+ * 两者组合把输入规模控制在常数级，同时保留早期需求编号、约束等关键事实。
+ */
+const CONTEXT_MAX_MESSAGES = 20;
+const CONTEXT_KEEP_RECENT = 10;
 
 /**
  * `analyze` 的返回结构 = 编排结果 + 持久化信息 + 本轮检索到的文档。
@@ -56,8 +80,28 @@ export interface AdvancedAnalysisResult {
    * 前端当前按 `reply` 渲染助手气泡，因此这里显式回传，避免接口升级后页面空白。
    */
   reply: string;
+  /**
+   * `need_clarification` 时附带：启动会话内交互流程要渲染的组件；其它情况为空数组。
+   * 组件会随 assistant 消息写入 messages.metadata，因此刷新后仍可回放。
+   */
+  components: UIResponse[];
   /** 本次参与分析的检索片段（来自当前用户自己的文档）。 */
   retrievedDocuments: SearchResult[];
+  /** 失败时的结构化原因（与编排层契约一致）。 */
+  error?: OrchestratorError;
+}
+
+/**
+ * analyze 的运行期选项。
+ *
+ * 这里刻意保持「可选」：原来的三参数调用（会话内交互流程、测试）无需改动，
+ * 只有需要 SSE 的入口（/chat/stream）才传入回调。
+ */
+export interface AnalyzeOptions {
+  /** 最终回答的逐 token 出口。 */
+  stream?: AnalysisStreamSink;
+  /** 每个 Agent 节点的完成事件，用于前端展示进度。 */
+  onStep?: (step: OrchestratorStep) => void;
 }
 
 /**
@@ -78,10 +122,20 @@ export interface AdvancedAnalysisResult {
  */
 @Injectable()
 export class AdvancedAnalysisService {
+  private readonly logger = new Logger(AdvancedAnalysisService.name);
+
   constructor(
     private readonly orchestrator: OrchestratorService,
     private readonly search: SearchService,
     private readonly messageService: MessageService,
+    // 交互流程状态机：需要澄清时用它产出「选择需求类型」等组件。
+    private readonly uiFlow: UIFlowService,
+    // 压缩历史需要一次模型调用；复用全局唯一模型，不额外创建实例。
+    @Inject(CHAT_MODEL) private readonly model: ChatOpenAI,
+    // 运行记录落库（P2）：best-effort，失败不影响用户本轮对话。
+    private readonly analysisRun: AnalysisRunService,
+    // 检索开关、模式与 topK 都来自配置，避免会话层再维护一份硬编码。
+    @Inject(LANGCHAIN_CONFIG) private readonly config: LangChainConfig,
   ) {}
 
   /**
@@ -99,12 +153,16 @@ export class AdvancedAnalysisService {
    *                       保证模型只能看到「提问者自己」的文档。
    * @param conversationId 会话 id。既是历史的来源，也是结论的落点。
    * @param input          用户本轮原始输入。
+   * @param options        可选的流式出口与步骤回调；不传时走原来的「跑完一次性返回」。
    */
   async analyze(
     userId: string,
     conversationId: string,
     input: string,
+    options: AnalyzeOptions = {},
   ): Promise<AdvancedAnalysisResult> {
+    const startedAt = Date.now();
+
     // 1) 读取会话历史。
     //    DbChatMessageHistory 只是「某会话在数据库中的视图」：它不缓存任何消息，
     //    getMessages() 每次都实时查库，因此不存在缓存过期或多实例不一致的问题。
@@ -116,19 +174,43 @@ export class AdvancedAnalysisService {
     );
     const historyMessages = await history.getMessages();
 
+    // 1.1) 上下文预算：先按条数裁剪，再把更早的消息压缩成摘要。
+    //      压缩会多一次模型调用，因此只在「裁剪后仍超过 keepRecent」时发生；
+    //      失败时回退到裁剪结果，不能因为压缩失败就让整轮对话不可用。
+    const contextMessages = await this.buildContextMessages(historyMessages);
+
     // 2) 语义检索当前用户的文档。
     //    userId 来自 JWT 而非请求体，用户无法通过参数读到别人的文档；
     //    query 直接用本轮输入：它通常就是本次分析要回答/扩展的核心诉求。
-    const retrievedDocuments = await this.search.similaritySearch(
-      input,
-      userId,
-      RETRIEVAL_TOP_K,
-    );
+    //    retrieval.enabled=false 时完全不注入文档，保持显式关闭语义；
+    //    检索失败时降级为空上下文：知识库不可用不应该让整轮对话直接失败，
+    //    但必须在日志里留下明确原因，便于区分「没有资料」与「检索坏了」。
+    let retrievedDocuments: SearchResult[] = [];
+    if (this.config.retrieval.enabled) {
+      try {
+        const retrieval = await this.search.search(
+          input,
+          userId,
+          this.config.retrieval.topK,
+        );
+        retrievedDocuments = retrieval.documents;
+
+        if (retrieval.diagnostics.degraded) {
+          this.logger.warn(
+            `检索发生降级：stage=${retrieval.diagnostics.failureStages.join(
+              ',',
+            )} mode=${retrieval.diagnostics.mode}`,
+          );
+        }
+      } catch (error) {
+        this.logger.warn(`文档检索失败，降级为空上下文：${toErrorMessage(error)}`);
+      }
+    }
 
     // 3) 拼接历史 + 本轮输入。
     //    为什么必须带上历史？用户本轮可能只说「帮我出份报告」，真正描述需求的内容在前几轮。
     //    而编排层是无状态的（不认识 conversationId、不会自己读库），不拼进去就会「答非所问」。
-    const analysisInput = buildAnalysisInput(historyMessages, input);
+    const analysisInput = buildAnalysisInput(contextMessages, input);
 
     // 4) 多 Agent 分析。检索上下文作为独立参数传入，由编排层统一并入每个子 Agent 的输入，
     //    保证「分析与风控看到的是同一份参考文档」，而不是各拼各的。
@@ -137,6 +219,7 @@ export class AdvancedAnalysisService {
     const result = await this.orchestrator.orchestrate(
       analysisInput,
       retrievedContext,
+      { stream: options.stream, onStep: options.onStep },
     );
 
     // 5) 把本轮对话事实写回 messages 表。
@@ -147,16 +230,73 @@ export class AdvancedAnalysisService {
     //    为什么结论也用 addMessage(new AIMessage(...)) 而不重新调一次模型？
     //    报告已经在手上了，再让模型复述一遍纯属浪费 token，还可能改写出一份不一致的内容。
     const reply = buildConclusion(result);
-    await history.addUserMessage(input);
-    await history.addMessage(new AIMessage(reply));
 
-    // 6) 返回完整结果。
+    // 需要澄清时，把澄清追问升级为可交互组件（选择需求类型）。
+    // 组件要随消息落库，才能刷新后回放，因此必须走 MessageService 直接写 metadata
+    // （DbChatMessageHistory 只会写 response_metadata，装不下业务组件）。
+    const components: UIResponse[] =
+      result.status === 'need_clarification'
+        ? this.uiFlow.startResponse().components
+        : [];
+
+    await history.addUserMessage(input);
+    if (components.length > 0) {
+      await this.messageService.addMessage(
+        conversationId,
+        MessageRole.ASSISTANT,
+        reply,
+        { components } as unknown as Prisma.InputJsonValue,
+      );
+    } else {
+      await history.addMessage(new AIMessage(reply));
+    }
+
+    // 6) 落审计记录（steps / status / error），再返回完整结果。
+    //    只记录运行元数据，不复制用户原文与报告正文。
+    await this.analysisRun.record({
+      conversationId,
+      userId,
+      status: result.status,
+      intent: result.intent,
+      fallback: result.fallback,
+      errorCode: result.error?.code,
+      errorMessage: result.error?.message,
+      steps: result.steps,
+      durationMs: Date.now() - startedAt,
+    });
+
     return {
       conversationId,
       ...result,
       reply,
+      components,
       retrievedDocuments,
     };
+  }
+
+  /**
+   * 把完整历史收敛到可控的上下文：先裁剪、再压缩。
+   *
+   * 顺序不能反：裁剪是零成本的「直接遗忘」，先砍掉过老的尾部，
+   * 再让压缩只处理真正保留窗口里的早期消息，减少摘要调用与信息损失。
+   */
+  private async buildContextMessages(
+    historyMessages: BaseMessage[],
+  ): Promise<BaseMessage[]> {
+    const trimmed = trimMessagesForContext(historyMessages, {
+      maxMessages: CONTEXT_MAX_MESSAGES,
+    });
+
+    try {
+      return await compressConversation(trimmed, createSummaryModel(this.model), {
+        keepRecent: CONTEXT_KEEP_RECENT,
+      });
+    } catch (error) {
+      // 压缩失败（模型超时/限流/返回异常）不应阻断主流程：
+      // 退化为「只有裁剪」的上下文，仍然能继续本轮分析。
+      this.logger.warn(`历史压缩失败，回退到裁剪结果：${toErrorMessage(error)}`);
+      return trimmed;
+    }
   }
 }
 
@@ -193,8 +333,11 @@ function buildAnalysisInput(history: BaseMessage[], input: string): string {
 /**
  * 把检索结果拼成一段带标注的参考文档文本。
  *
- * 为什么要标相似度？它让模型（以及事后排查的人）能判断某条片段是否值得采信：
- * 相似度很低的片段更容易是噪声，模型可以据此弱化其权重。
+ * 标注包含文件名、分片序号、来源与余弦相似度：
+ *   - 文件名/分片序号用于事后溯源；
+ *   - 来源（vector/lexical/exact）说明这条证据是被哪条召回路线找到的；
+ *   - 相似度可能为 null（混合检索补算失败时），此时明确写「未知」，
+ *     不能用 0 或重排分数伪装成相似度。
  * 检索为空时返回空串，由编排层决定是否显示「无参考文档」。
  */
 function buildRetrievedContext(results: SearchResult[]): string {
@@ -203,12 +346,23 @@ function buildRetrievedContext(results: SearchResult[]): string {
   }
 
   return results
-    .map(
-      (result, index) =>
-        `【文档片段 ${index + 1}（相似度 ${result.score.toFixed(4)}）】\n${
-          result.content
-        }`,
-    )
+    .map((result, index) => {
+      const location =
+        result.filename && result.chunkIndex !== undefined
+          ? `${result.filename} 第 ${result.chunkIndex + 1} 片`
+          : result.filename;
+      const score =
+        typeof result.score === 'number'
+          ? `相似度 ${result.score.toFixed(4)}`
+          : '相似度未知';
+      const sources =
+        result.sources && result.sources.length > 0
+          ? `来源 ${result.sources.join('+')}`
+          : undefined;
+      const meta = [location, score, sources].filter(Boolean).join('，');
+
+      return `【文档片段 ${index + 1}（${meta}）】\n${result.content}`;
+    })
     .join('\n\n');
 }
 
@@ -250,6 +404,10 @@ function roleLabel(role: string): string {
       return '用户';
     case 'ai':
       return '助手';
+    case 'system':
+      // 压缩产物是一条 SystemMessage；用「摘要」而不是原始类型名，
+      // 让模型明确知道这段不是用户原话，而是对更早对话的归纳。
+      return '摘要';
     default:
       return role;
   }
@@ -260,4 +418,36 @@ function messageText(message: BaseMessage): string {
   return typeof message.content === 'string'
     ? message.content
     : JSON.stringify(message.content);
+}
+
+/**
+ * 把 ChatOpenAI 适配成压缩器需要的窄接口。
+ *
+ * 压缩工具刻意只声明 invoke(messages: {role, content}[])，不依赖 LangChain 类型；
+ * 这里负责把 OpenAI 风格的角色映射回 LangChain 消息，避免把框架细节泄漏进工具层。
+ */
+function createSummaryModel(model: ChatOpenAI): SummaryModel {
+  return {
+    async invoke(messages) {
+      const response = await model.invoke(
+        messages.map(({ role, content }) => {
+          switch (role) {
+            case 'assistant':
+              return new AIMessage(content);
+            case 'system':
+              return new SystemMessage(content);
+            default:
+              return new HumanMessage(content);
+          }
+        }),
+      );
+
+      return { content: messageText(response) };
+    },
+  };
+}
+
+/** 把未知异常转成可读文案，供日志与降级分支使用。 */
+function toErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

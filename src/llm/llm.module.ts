@@ -13,9 +13,7 @@ import {
   REQUIREMENT_CHAIN,
 } from './requirement.chain.js';
 import { RequirementService } from './requirement.service.js';
-import { UIChatController } from './ui-protocol/ui-chat.controller.js';
 import { UIFlowService } from './ui-protocol/ui-flow.service.js';
-import { UIResponseService } from './ui-protocol/ui-response.service.js';
 
 /**
  * 基础能力模块：只负责「怎么创建模型」「怎么调模型」以及最基础的需求抽取链路。
@@ -28,7 +26,7 @@ import { UIResponseService } from './ui-protocol/ui-response.service.js';
  * 全项目只应存在一个模型实例与一份配置，谁需要就 import 本模块复用。
  */
 @Module({
-  controllers: [LlmController, UIChatController],
+  controllers: [LlmController],
   providers: [
     {
       provide: LANGCHAIN_CONFIG,
@@ -47,10 +45,8 @@ import { UIResponseService } from './ui-protocol/ui-response.service.js';
     },
     LlmService,
     RequirementService,
-    // UI 响应协议：UIResponseService 是「模型驱动」的组件生成，
-    // UIFlowService 是「状态机驱动」的流程推进，二者配合支撑 /api/ui-chat 的两个方向。
-    // 它们都依赖本模块的 CHAT_MODEL 单例，因此在此注册即可复用，无需重新创建模型。
-    UIResponseService,
+    // UI 交互流程的状态机。它不依赖模型，是无状态的纯函数；
+    // 原先独立的 /api/ui-chat 入口已并入会话，这里仅保留服务供会话侧复用。
     UIFlowService,
   ],
   exports: [
@@ -59,6 +55,8 @@ import { UIResponseService } from './ui-protocol/ui-response.service.js';
     LANGCHAIN_CONFIG,
     LlmService,
     RequirementService,
+    // 会话内交互流程复用该状态机，导出后供 ConversationModule 注入。
+    UIFlowService,
   ],
 })
 export class LlmModule {}

@@ -14,23 +14,19 @@ import type {
 /**
  * UIFlowService —— 需求分析流程的「确定性状态机」。
  *
- * 与 UIResponseService 的分工：
- *   - UIResponseService 把输入交给**模型**，由模型自由决定返回什么组件（概率性、灵活）；
+ * 职责边界：
  *   - 本服务完全**不调用模型**，只依据「当前阶段 + 用户操作」决定下一步（确定性、可预测）。
- *
- * 为什么要有这层确定性逻辑？
  *   流程类交互（选类型 → 填详情 → 确认 → 提交）的跳转规则是固定的，
- *   交给模型反而会出现「该确认时又给表单」「漏掉进度条」等不稳定行为。
- *   把固定部分收敛成状态机，模型只负责自然语言与自由场景，系统整体才可控、可测试。
+ *   交给模型反而会出现「该确认时又给表单」「漏掉进度条」等不稳定行为；
+ *   把固定部分收敛成状态机，系统整体才可控、可测试。
  *
- * ⚠️ 会话状态目前存在**进程内存**里（Map）。
- *   这与 DbChatMessageHistory 用数据库持久化历史的取舍不同：
- *   这里是「流程中的临时状态」，进程重启即丢失、多实例间也不共享，
- *   适合教学演示。生产环境应替换为 Redis 或数据库，并给状态加过期时间。
+ * ⚠️ 本服务是**无状态**的纯函数：不持有任何会话状态（advance 接收旧状态、返回新状态）。
+ *   状态的持久化交给 ConversationInteractionService（写入 Conversation.interactionState），
+ *   因此进程重启、换设备都不会丢失进行中的流程，多实例之间也天然共享。
  */
 
-/** 状态机内部维护的单个会话状态。 */
-interface RequirementSessionState {
+/** 交互流程状态：由 ConversationInteractionService 持久化在 Conversation.interactionState。 */
+export interface UIFlowState {
   stage: RequirementFlowStage;
   /** 用户在 selection 组件里选择的需求类型 value。 */
   requirementType?: string;
@@ -38,6 +34,12 @@ interface RequirementSessionState {
   requirementTypeLabel?: string;
   /** 用户在 form 组件里填写的详情（字段名 → 值）。 */
   details?: Record<string, string | number>;
+}
+
+/** 一次推进的结果：新状态 + 要返回给前端的回复。 */
+export interface UIFlowStep {
+  state: UIFlowState;
+  response: AIUIResponse;
 }
 
 /**
@@ -72,36 +74,69 @@ const REQUIREMENT_TYPE_OPTIONS = [
   },
 ] as const;
 
+/**
+ * 每个阶段「应该」接收的操作类型。
+ *
+ * 用途：advance 在处理前校验操作与阶段是否匹配，拒绝旧组件/乱序操作导致的跳步
+ * （例如在 idle 阶段直接回传 confirmation，把流程一步推到 completed）。
+ * 这不是业务规则，而是「状态机只能沿既定路径前进」的一致性保证。
+ */
+const EXPECTED_ACTION_TYPE: Record<RequirementFlowStage, UIAction['type']> = {
+  idle: 'selection',
+  collecting_details: 'form',
+  confirming: 'confirmation',
+  completed: 'action_buttons',
+};
+
 @Injectable()
 export class UIFlowService {
-  /** 会话状态表：sessionId → 流程状态。 */
-  private readonly sessions = new Map<string, RequirementSessionState>();
+  /** 初始状态：尚未选择需求类型。 */
+  initialState(): UIFlowState {
+    return { stage: 'idle' };
+  }
+
+  /** 流程启动时渲染的第一个回复（选择需求类型）。 */
+  startResponse(): AIUIResponse {
+    return {
+      message: '请选择需求类型，我会据此收集需求详情。',
+      components: [this.buildTypeSelection()],
+    };
+  }
 
   /**
-   * 处理一次 UI 操作，推进状态机并返回下一步该渲染的内容。
+   * 处理一次 UI 操作，返回新状态与下一步回复。
    *
-   * @param sessionId 会话标识，用于定位该用户当前的流程状态。
-   * @param action    用户在 UI 上产生的操作（选择 / 提交表单 / 确认 / 点按钮 / 输入文本）。
+   * 纯函数：只依赖入参 state 与 action，不读写任何存储——持久化交给调用方。
+   *
+   * @param state  当前流程状态。
+   * @param action 用户在 UI 上产生的操作（选择 / 提交表单 / 确认 / 点按钮 / 输入文本）。
    */
-  handleAction(sessionId: string, action: UIAction): AIUIResponse {
-    // 取状态，缺省视为 idle：这样「从未调用过 chat 的会话直接提交表单」也不会崩，
-    // 而是被当作 idle 阶段处理（见各处理函数的容错分支）。
-    const state = this.getState(sessionId);
+  advance(state: UIFlowState, action: UIAction): UIFlowStep {
+    // 阶段校验：非自由文本的操作必须与当前阶段期望的类型一致；
+    // 否则说明是旧组件或乱序操作，直接拒绝，避免状态机被跳步带偏。
+    if (
+      action.type !== 'text' &&
+      action.type !== EXPECTED_ACTION_TYPE[state.stage]
+    ) {
+      throw new Error(
+        `操作类型 ${action.type} 与当前阶段 ${state.stage} 不匹配`,
+      );
+    }
 
     // 按 action.type 分发：UIAction 是可辨识联合，TS 会在每个分支里把 action 收窄到具体类型。
     switch (action.type) {
       case 'selection':
-        return this.onSelection(sessionId, state, action);
+        return this.onSelection(state, action);
       case 'form':
-        return this.onFormSubmit(sessionId, state, action);
+        return this.onFormSubmit(state, action);
       case 'confirmation':
-        return this.onConfirmation(sessionId, state, action);
+        return this.onConfirmation(state, action);
       case 'action_buttons':
-        return this.onActionButton(sessionId, state, action);
+        return this.onActionButton(state, action);
       case 'text':
         // 自由文本不改变阶段，只把当前阶段对应的组件重新渲染一遍，
         // 起到「引导用户回到流程正轨」的作用。
-        return this.renderStage(state);
+        return { state, response: this.renderStage(state) };
     }
   }
 
@@ -111,110 +146,124 @@ export class UIFlowService {
 
   /** 用户选择了需求类型 → 进入「收集详情」阶段，返回表单 + 进度条。 */
   private onSelection(
-    sessionId: string,
-    state: RequirementSessionState,
+    state: UIFlowState,
     action: Extract<UIAction, { type: 'selection' }>,
-  ): AIUIResponse {
+  ): UIFlowStep {
     // 约定单选取第一个值；即便客户端多传，也只认首个，保证状态唯一。
     const value = action.values[0] ?? '';
     const option = REQUIREMENT_TYPE_OPTIONS.find(
       (item) => item.value === value,
     );
-    const nextState: RequirementSessionState = {
+    const nextState: UIFlowState = {
       ...state,
       stage: 'collecting_details',
       requirementType: value,
       requirementTypeLabel: option?.label ?? value,
     };
-    this.sessions.set(sessionId, nextState);
 
     return {
-      message: `已选择需求类型「${nextState.requirementTypeLabel}」，请补充需求详情。`,
-      // 进度条放前面让用户先看到所处阶段，再看到要填的表单。
-      components: [this.buildSteps(0), this.buildDetailsForm(nextState)],
+      state: nextState,
+      response: {
+        message: `已选择需求类型「${nextState.requirementTypeLabel}」，请补充需求详情。`,
+        // 进度条放前面让用户先看到所处阶段，再看到要填的表单。
+        components: [this.buildSteps(0), this.buildDetailsForm(nextState)],
+      },
     };
   }
 
   /** 用户提交了详情表单 → 进入「等待确认」阶段，返回 confirmation + steps。 */
   private onFormSubmit(
-    sessionId: string,
-    state: RequirementSessionState,
+    state: UIFlowState,
     action: Extract<UIAction, { type: 'form' }>,
-  ): AIUIResponse {
-    const nextState: RequirementSessionState = {
+  ): UIFlowStep {
+    const nextState: UIFlowState = {
       ...state,
       stage: 'confirming',
       details: action.values,
     };
-    this.sessions.set(sessionId, nextState);
 
     return {
-      message: '请核对以下信息，确认无误后提交需求分析。',
-      // 测试期望：此处应返回 confirmation 组件 + steps 组件。
-      components: [this.buildConfirmation(nextState), this.buildSteps(0)],
+      state: nextState,
+      response: {
+        message: '请核对以下信息，确认无误后提交需求分析。',
+        // 测试期望：此处应返回 confirmation 组件 + steps 组件。
+        components: [this.buildConfirmation(nextState), this.buildSteps(0)],
+      },
     };
   }
 
   /** 用户在确认框上点了确认 / 取消。 */
   private onConfirmation(
-    sessionId: string,
-    state: RequirementSessionState,
+    state: UIFlowState,
     action: Extract<UIAction, { type: 'confirmation' }>,
-  ): AIUIResponse {
+  ): UIFlowStep {
     // 未确认（点了取消）→ 退回详情阶段，允许继续修改。
     if (!action.confirmed) {
-      const nextState: RequirementSessionState = {
+      const nextState: UIFlowState = {
         ...state,
         stage: 'collecting_details',
       };
-      this.sessions.set(sessionId, nextState);
 
       return {
-        message: '已取消提交，你可以继续修改需求详情。',
-        components: [this.buildSteps(0), this.buildDetailsForm(nextState)],
+        state: nextState,
+        response: {
+          message: '已取消提交，你可以继续修改需求详情。',
+          components: [this.buildSteps(0), this.buildDetailsForm(nextState)],
+        },
       };
     }
 
     // 已确认 → 本次提交流程走完，流程推进到「需求分析」阶段。
-    const nextState: RequirementSessionState = {
+    const nextState: UIFlowState = {
       ...state,
       stage: 'completed',
     };
-    this.sessions.set(sessionId, nextState);
 
     return {
-      message: '需求已提交，正在进入需求分析阶段。',
-      // current = 1：第一步「提交需求」已完成，「需求分析」成为当前步骤。
-      components: [this.buildSteps(1), this.buildCompletionActions()],
+      state: nextState,
+      response: {
+        message: '需求已提交，正在进入需求分析阶段。',
+        // current = 1：第一步「提交需求」已完成，「需求分析」成为当前步骤。
+        components: [this.buildSteps(1), this.buildCompletionActions()],
+      },
     };
   }
 
   /** 用户点击了操作按钮。 */
   private onActionButton(
-    sessionId: string,
-    state: RequirementSessionState,
+    state: UIFlowState,
     action: Extract<UIAction, { type: 'action_buttons' }>,
-  ): AIUIResponse {
+  ): UIFlowStep {
     switch (action.value) {
       case 'view_list':
         return {
-          message: '这是最近提交的需求列表。',
-          components: [this.buildRequirementTable(state)],
+          state,
+          response: {
+            message: '这是最近提交的需求列表。',
+            components: [this.buildRequirementTable(state)],
+          },
         };
 
       case 'create_another':
         // 重置回 idle，重新走一遍提交流程。
-        this.sessions.set(sessionId, { stage: 'idle' });
         return {
-          message: '好的，请选择新需求的类型。',
-          components: [this.buildTypeSelection()],
+          state: { stage: 'idle' },
+          response: {
+            message: '好的，请选择新需求的类型。',
+            components: [this.buildTypeSelection()],
+          },
         };
 
       default:
         // 未知动作值：不改变状态，只回一段文本提示，避免状态机被非法输入带偏。
         return {
-          message: `暂不支持的操作：${action.value}`,
-          components: [{ type: 'text', content: '请从界面提供的按钮中选择。' }],
+          state,
+          response: {
+            message: `暂不支持的操作：${action.value}`,
+            components: [
+              { type: 'text', content: '请从界面提供的按钮中选择。' },
+            ],
+          },
         };
     }
   }
@@ -224,7 +273,7 @@ export class UIFlowService {
   // ------------------------------------------------------------------------
 
   /** 依据当前阶段，重新渲染该阶段对应的组件。 */
-  private renderStage(state: RequirementSessionState): AIUIResponse {
+  private renderStage(state: UIFlowState): AIUIResponse {
     switch (state.stage) {
       case 'idle':
         return {
@@ -267,7 +316,7 @@ export class UIFlowService {
   }
 
   /** 需求详情表单，覆盖 input / select / textarea / date / number 五种字段类型。 */
-  private buildDetailsForm(state: RequirementSessionState): UIFormComponent {
+  private buildDetailsForm(state: UIFlowState): UIFormComponent {
     return {
       type: 'form',
       id: 'requirement-details',
@@ -325,9 +374,7 @@ export class UIFlowService {
   }
 
   /** 提交前的确认对话框，摘要取自用户填写的详情。 */
-  private buildConfirmation(
-    state: RequirementSessionState,
-  ): UIConfirmationComponent {
+  private buildConfirmation(state: UIFlowState): UIConfirmationComponent {
     const details = state.details ?? {};
 
     return {
@@ -388,9 +435,7 @@ export class UIFlowService {
    * 演示环境没有真实的持久化需求库，因此除当前会话这条数据外，其余为示例数据，
    * 目的是展示 table 组件如何批量承载结构化数据。
    */
-  private buildRequirementTable(
-    state: RequirementSessionState,
-  ): UITableComponent {
+  private buildRequirementTable(state: UIFlowState): UITableComponent {
     const details = state.details ?? {};
 
     const currentRow =
@@ -435,10 +480,5 @@ export class UIFlowService {
         },
       ],
     };
-  }
-
-  /** 读取会话状态，缺省返回 idle。 */
-  private getState(sessionId: string): RequirementSessionState {
-    return this.sessions.get(sessionId) ?? { stage: 'idle' };
   }
 }

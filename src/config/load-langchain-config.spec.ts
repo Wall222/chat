@@ -35,6 +35,8 @@ tools:
 features:
   stream: true
   batch: true
+  deepAnalysis: true
+  expertAnalysis: false
 `);
 
     const config = loadLangChainConfig({ configPath });
@@ -48,6 +50,13 @@ features:
       retrieval: {
         enabled: false,
         topK: 4,
+        mode: 'vector',
+        vectorTopK: 20,
+        lexicalTopK: 20,
+        exactTopK: 10,
+        candidateLimit: 30,
+        rrfK: 60,
+        rerankTimeoutMs: 3000,
       },
       tools: {
         enabled: false,
@@ -55,6 +64,8 @@ features:
       features: {
         stream: true,
         batch: true,
+        deepAnalysis: true,
+        expertAnalysis: false,
       },
     });
 
@@ -86,13 +97,14 @@ tools:
 features:
   stream: true
   batch: true
+  deepAnalysis: true
 `);
     const config = loadLangChainConfig({ configPath });
 
     expect(() => getApiKeys({}, config)).toThrow('OPENAI_API_KEY is required');
   });
 
-  it('在启用检索时要求嵌入和向量数据库凭证', () => {
+  it('启用检索不再要求云端嵌入/向量库凭证（本地模型 + pgvector）', () => {
     const configPath = createConfigFile(`
 llm:
   model: deepseek-chat
@@ -106,10 +118,11 @@ tools:
 features:
   stream: true
   batch: true
+  deepAnalysis: true
 `);
     const config = loadLangChainConfig({ configPath });
 
-    expect(() =>
+    expect(
       getApiKeys(
         {
           OPENAI_API_KEY: 'test-key',
@@ -117,7 +130,54 @@ features:
         },
         config,
       ),
-    ).toThrow('EMBEDDING_API_KEY is required when retrieval is enabled');
+    ).toEqual({
+      openaiApiKey: 'test-key',
+      openaiBaseUrl: 'https://api.deepseek.com/v1',
+    });
+  });
+
+  it('expertAnalysis 缺省为 false，出现时必须是布尔值', () => {
+    const missingConfigPath = createConfigFile(`
+llm:
+  model: deepseek-chat
+  temperature: 0.7
+  maxTokens: 2048
+retrieval:
+  enabled: false
+  topK: 4
+tools:
+  enabled: false
+features:
+  stream: true
+  batch: true
+  deepAnalysis: true
+`);
+
+    expect(
+      loadLangChainConfig({ configPath: missingConfigPath }).features
+        .expertAnalysis,
+    ).toBe(false);
+
+    const invalidConfigPath = createConfigFile(`
+llm:
+  model: deepseek-chat
+  temperature: 0.7
+  maxTokens: 2048
+retrieval:
+  enabled: false
+  topK: 4
+tools:
+  enabled: false
+features:
+  stream: true
+  batch: true
+  deepAnalysis: true
+  expertAnalysis: enabled
+`);
+
+    expect(() => loadLangChainConfig({ configPath: invalidConfigPath })).toThrow(
+      'features.expertAnalysis must be a boolean',
+    );
   });
 
   it('拒绝非布尔值的功能开关', () => {
@@ -134,6 +194,7 @@ tools:
 features:
   stream: enabled
   batch: true
+  deepAnalysis: true
 `);
 
     expect(() => loadLangChainConfig({ configPath })).toThrow(

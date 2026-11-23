@@ -56,7 +56,8 @@ export const ModelName = {
   Message: 'Message',
   Document: 'Document',
   DocumentChunk: 'DocumentChunk',
-  TaskEvent: 'TaskEvent'
+  TaskEvent: 'TaskEvent',
+  AnalysisRun: 'AnalysisRun'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -90,7 +91,8 @@ export const ConversationScalarFieldEnum = {
   userId: 'userId',
   title: 'title',
   createdAt: 'createdAt',
-  updatedAt: 'updatedAt'
+  updatedAt: 'updatedAt',
+  interactionState: 'interactionState'
 } as const
 
 export type ConversationScalarFieldEnum = (typeof ConversationScalarFieldEnum)[keyof typeof ConversationScalarFieldEnum]
@@ -128,7 +130,10 @@ export const DocumentChunkScalarFieldEnum = {
   id: 'id',
   documentId: 'documentId',
   content: 'content',
-  chunkIndex: 'chunkIndex'
+  chunkIndex: 'chunkIndex',
+  lexicalText: 'lexicalText',
+  lexicalVersion: 'lexicalVersion',
+  exactTokens: 'exactTokens'
 } as const
 
 export type DocumentChunkScalarFieldEnum = (typeof DocumentChunkScalarFieldEnum)[keyof typeof DocumentChunkScalarFieldEnum]
@@ -147,6 +152,23 @@ export const TaskEventScalarFieldEnum = {
 } as const
 
 export type TaskEventScalarFieldEnum = (typeof TaskEventScalarFieldEnum)[keyof typeof TaskEventScalarFieldEnum]
+
+
+export const AnalysisRunScalarFieldEnum = {
+  id: 'id',
+  conversationId: 'conversationId',
+  userId: 'userId',
+  status: 'status',
+  intent: 'intent',
+  fallback: 'fallback',
+  errorCode: 'errorCode',
+  errorMessage: 'errorMessage',
+  steps: 'steps',
+  durationMs: 'durationMs',
+  createdAt: 'createdAt'
+} as const
+
+export type AnalysisRunScalarFieldEnum = (typeof AnalysisRunScalarFieldEnum)[keyof typeof AnalysisRunScalarFieldEnum]
 
 
 export const SortOrder = {

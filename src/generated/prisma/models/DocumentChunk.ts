@@ -39,6 +39,8 @@ export type DocumentChunkMinAggregateOutputType = {
   documentId: string | null
   content: string | null
   chunkIndex: number | null
+  lexicalText: string | null
+  lexicalVersion: string | null
 }
 
 export type DocumentChunkMaxAggregateOutputType = {
@@ -46,6 +48,8 @@ export type DocumentChunkMaxAggregateOutputType = {
   documentId: string | null
   content: string | null
   chunkIndex: number | null
+  lexicalText: string | null
+  lexicalVersion: string | null
 }
 
 export type DocumentChunkCountAggregateOutputType = {
@@ -53,6 +57,9 @@ export type DocumentChunkCountAggregateOutputType = {
   documentId: number
   content: number
   chunkIndex: number
+  lexicalText: number
+  lexicalVersion: number
+  exactTokens: number
   _all: number
 }
 
@@ -70,6 +77,8 @@ export type DocumentChunkMinAggregateInputType = {
   documentId?: true
   content?: true
   chunkIndex?: true
+  lexicalText?: true
+  lexicalVersion?: true
 }
 
 export type DocumentChunkMaxAggregateInputType = {
@@ -77,6 +86,8 @@ export type DocumentChunkMaxAggregateInputType = {
   documentId?: true
   content?: true
   chunkIndex?: true
+  lexicalText?: true
+  lexicalVersion?: true
 }
 
 export type DocumentChunkCountAggregateInputType = {
@@ -84,6 +95,9 @@ export type DocumentChunkCountAggregateInputType = {
   documentId?: true
   content?: true
   chunkIndex?: true
+  lexicalText?: true
+  lexicalVersion?: true
+  exactTokens?: true
   _all?: true
 }
 
@@ -178,6 +192,9 @@ export type DocumentChunkGroupByOutputType = {
   documentId: string
   content: string
   chunkIndex: number
+  lexicalText: string | null
+  lexicalVersion: string | null
+  exactTokens: string[]
   _count: DocumentChunkCountAggregateOutputType | null
   _avg: DocumentChunkAvgAggregateOutputType | null
   _sum: DocumentChunkSumAggregateOutputType | null
@@ -208,6 +225,9 @@ export type DocumentChunkWhereInput = {
   documentId?: Prisma.StringFilter<"DocumentChunk"> | string
   content?: Prisma.StringFilter<"DocumentChunk"> | string
   chunkIndex?: Prisma.IntFilter<"DocumentChunk"> | number
+  lexicalText?: Prisma.StringNullableFilter<"DocumentChunk"> | string | null
+  lexicalVersion?: Prisma.StringNullableFilter<"DocumentChunk"> | string | null
+  exactTokens?: Prisma.StringNullableListFilter<"DocumentChunk">
   document?: Prisma.XOR<Prisma.DocumentScalarRelationFilter, Prisma.DocumentWhereInput>
 }
 
@@ -216,6 +236,9 @@ export type DocumentChunkOrderByWithRelationInput = {
   documentId?: Prisma.SortOrder
   content?: Prisma.SortOrder
   chunkIndex?: Prisma.SortOrder
+  lexicalText?: Prisma.SortOrderInput | Prisma.SortOrder
+  lexicalVersion?: Prisma.SortOrderInput | Prisma.SortOrder
+  exactTokens?: Prisma.SortOrder
   document?: Prisma.DocumentOrderByWithRelationInput
 }
 
@@ -227,6 +250,9 @@ export type DocumentChunkWhereUniqueInput = Prisma.AtLeast<{
   documentId?: Prisma.StringFilter<"DocumentChunk"> | string
   content?: Prisma.StringFilter<"DocumentChunk"> | string
   chunkIndex?: Prisma.IntFilter<"DocumentChunk"> | number
+  lexicalText?: Prisma.StringNullableFilter<"DocumentChunk"> | string | null
+  lexicalVersion?: Prisma.StringNullableFilter<"DocumentChunk"> | string | null
+  exactTokens?: Prisma.StringNullableListFilter<"DocumentChunk">
   document?: Prisma.XOR<Prisma.DocumentScalarRelationFilter, Prisma.DocumentWhereInput>
 }, "id">
 
@@ -235,6 +261,9 @@ export type DocumentChunkOrderByWithAggregationInput = {
   documentId?: Prisma.SortOrder
   content?: Prisma.SortOrder
   chunkIndex?: Prisma.SortOrder
+  lexicalText?: Prisma.SortOrderInput | Prisma.SortOrder
+  lexicalVersion?: Prisma.SortOrderInput | Prisma.SortOrder
+  exactTokens?: Prisma.SortOrder
   _count?: Prisma.DocumentChunkCountOrderByAggregateInput
   _avg?: Prisma.DocumentChunkAvgOrderByAggregateInput
   _max?: Prisma.DocumentChunkMaxOrderByAggregateInput
@@ -250,12 +279,18 @@ export type DocumentChunkScalarWhereWithAggregatesInput = {
   documentId?: Prisma.StringWithAggregatesFilter<"DocumentChunk"> | string
   content?: Prisma.StringWithAggregatesFilter<"DocumentChunk"> | string
   chunkIndex?: Prisma.IntWithAggregatesFilter<"DocumentChunk"> | number
+  lexicalText?: Prisma.StringNullableWithAggregatesFilter<"DocumentChunk"> | string | null
+  lexicalVersion?: Prisma.StringNullableWithAggregatesFilter<"DocumentChunk"> | string | null
+  exactTokens?: Prisma.StringNullableListFilter<"DocumentChunk">
 }
 
 export type DocumentChunkUpdateInput = {
   id?: Prisma.StringFieldUpdateOperationsInput | string
   content?: Prisma.StringFieldUpdateOperationsInput | string
   chunkIndex?: Prisma.IntFieldUpdateOperationsInput | number
+  lexicalText?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  lexicalVersion?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  exactTokens?: Prisma.DocumentChunkUpdateexactTokensInput | string[]
   document?: Prisma.DocumentUpdateOneRequiredWithoutChunksNestedInput
 }
 
@@ -264,12 +299,18 @@ export type DocumentChunkUncheckedUpdateInput = {
   documentId?: Prisma.StringFieldUpdateOperationsInput | string
   content?: Prisma.StringFieldUpdateOperationsInput | string
   chunkIndex?: Prisma.IntFieldUpdateOperationsInput | number
+  lexicalText?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  lexicalVersion?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  exactTokens?: Prisma.DocumentChunkUpdateexactTokensInput | string[]
 }
 
 export type DocumentChunkUpdateManyMutationInput = {
   id?: Prisma.StringFieldUpdateOperationsInput | string
   content?: Prisma.StringFieldUpdateOperationsInput | string
   chunkIndex?: Prisma.IntFieldUpdateOperationsInput | number
+  lexicalText?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  lexicalVersion?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  exactTokens?: Prisma.DocumentChunkUpdateexactTokensInput | string[]
 }
 
 export type DocumentChunkUncheckedUpdateManyInput = {
@@ -277,6 +318,9 @@ export type DocumentChunkUncheckedUpdateManyInput = {
   documentId?: Prisma.StringFieldUpdateOperationsInput | string
   content?: Prisma.StringFieldUpdateOperationsInput | string
   chunkIndex?: Prisma.IntFieldUpdateOperationsInput | number
+  lexicalText?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  lexicalVersion?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  exactTokens?: Prisma.DocumentChunkUpdateexactTokensInput | string[]
 }
 
 export type DocumentChunkListRelationFilter = {
@@ -289,11 +333,22 @@ export type DocumentChunkOrderByRelationAggregateInput = {
   _count?: Prisma.SortOrder
 }
 
+export type StringNullableListFilter<$PrismaModel = never> = {
+  equals?: string[] | Prisma.ListStringFieldRefInput<$PrismaModel> | null
+  has?: string | Prisma.StringFieldRefInput<$PrismaModel> | null
+  hasEvery?: string[] | Prisma.ListStringFieldRefInput<$PrismaModel>
+  hasSome?: string[] | Prisma.ListStringFieldRefInput<$PrismaModel>
+  isEmpty?: boolean
+}
+
 export type DocumentChunkCountOrderByAggregateInput = {
   id?: Prisma.SortOrder
   documentId?: Prisma.SortOrder
   content?: Prisma.SortOrder
   chunkIndex?: Prisma.SortOrder
+  lexicalText?: Prisma.SortOrder
+  lexicalVersion?: Prisma.SortOrder
+  exactTokens?: Prisma.SortOrder
 }
 
 export type DocumentChunkAvgOrderByAggregateInput = {
@@ -305,6 +360,8 @@ export type DocumentChunkMaxOrderByAggregateInput = {
   documentId?: Prisma.SortOrder
   content?: Prisma.SortOrder
   chunkIndex?: Prisma.SortOrder
+  lexicalText?: Prisma.SortOrder
+  lexicalVersion?: Prisma.SortOrder
 }
 
 export type DocumentChunkMinOrderByAggregateInput = {
@@ -312,6 +369,8 @@ export type DocumentChunkMinOrderByAggregateInput = {
   documentId?: Prisma.SortOrder
   content?: Prisma.SortOrder
   chunkIndex?: Prisma.SortOrder
+  lexicalText?: Prisma.SortOrder
+  lexicalVersion?: Prisma.SortOrder
 }
 
 export type DocumentChunkSumOrderByAggregateInput = {
@@ -346,6 +405,11 @@ export type DocumentChunkUncheckedUpdateManyWithoutDocumentNestedInput = {
   deleteMany?: Prisma.DocumentChunkScalarWhereInput | Prisma.DocumentChunkScalarWhereInput[]
 }
 
+export type DocumentChunkUpdateexactTokensInput = {
+  set?: string[]
+  push?: string | string[]
+}
+
 export type DocumentChunkUpdateWithWhereUniqueWithoutDocumentInput = {
   where: Prisma.DocumentChunkWhereUniqueInput
   data: Prisma.XOR<Prisma.DocumentChunkUpdateWithoutDocumentInput, Prisma.DocumentChunkUncheckedUpdateWithoutDocumentInput>
@@ -364,24 +428,36 @@ export type DocumentChunkScalarWhereInput = {
   documentId?: Prisma.StringFilter<"DocumentChunk"> | string
   content?: Prisma.StringFilter<"DocumentChunk"> | string
   chunkIndex?: Prisma.IntFilter<"DocumentChunk"> | number
+  lexicalText?: Prisma.StringNullableFilter<"DocumentChunk"> | string | null
+  lexicalVersion?: Prisma.StringNullableFilter<"DocumentChunk"> | string | null
+  exactTokens?: Prisma.StringNullableListFilter<"DocumentChunk">
 }
 
 export type DocumentChunkUpdateWithoutDocumentInput = {
   id?: Prisma.StringFieldUpdateOperationsInput | string
   content?: Prisma.StringFieldUpdateOperationsInput | string
   chunkIndex?: Prisma.IntFieldUpdateOperationsInput | number
+  lexicalText?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  lexicalVersion?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  exactTokens?: Prisma.DocumentChunkUpdateexactTokensInput | string[]
 }
 
 export type DocumentChunkUncheckedUpdateWithoutDocumentInput = {
   id?: Prisma.StringFieldUpdateOperationsInput | string
   content?: Prisma.StringFieldUpdateOperationsInput | string
   chunkIndex?: Prisma.IntFieldUpdateOperationsInput | number
+  lexicalText?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  lexicalVersion?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  exactTokens?: Prisma.DocumentChunkUpdateexactTokensInput | string[]
 }
 
 export type DocumentChunkUncheckedUpdateManyWithoutDocumentInput = {
   id?: Prisma.StringFieldUpdateOperationsInput | string
   content?: Prisma.StringFieldUpdateOperationsInput | string
   chunkIndex?: Prisma.IntFieldUpdateOperationsInput | number
+  lexicalText?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  lexicalVersion?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  exactTokens?: Prisma.DocumentChunkUpdateexactTokensInput | string[]
 }
 
 
@@ -391,6 +467,9 @@ export type DocumentChunkSelect<ExtArgs extends runtime.Types.Extensions.Interna
   documentId?: boolean
   content?: boolean
   chunkIndex?: boolean
+  lexicalText?: boolean
+  lexicalVersion?: boolean
+  exactTokens?: boolean
   document?: boolean | Prisma.DocumentDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["documentChunk"]>
 
@@ -400,6 +479,9 @@ export type DocumentChunkSelectUpdateManyAndReturn<ExtArgs extends runtime.Types
   documentId?: boolean
   content?: boolean
   chunkIndex?: boolean
+  lexicalText?: boolean
+  lexicalVersion?: boolean
+  exactTokens?: boolean
   document?: boolean | Prisma.DocumentDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["documentChunk"]>
 
@@ -408,9 +490,12 @@ export type DocumentChunkSelectScalar = {
   documentId?: boolean
   content?: boolean
   chunkIndex?: boolean
+  lexicalText?: boolean
+  lexicalVersion?: boolean
+  exactTokens?: boolean
 }
 
-export type DocumentChunkOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "documentId" | "content" | "chunkIndex", ExtArgs["result"]["documentChunk"]>
+export type DocumentChunkOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "documentId" | "content" | "chunkIndex" | "lexicalText" | "lexicalVersion" | "exactTokens", ExtArgs["result"]["documentChunk"]>
 export type DocumentChunkInclude<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = {
   document?: boolean | Prisma.DocumentDefaultArgs<ExtArgs>
 }
@@ -428,6 +513,9 @@ export type $DocumentChunkPayload<ExtArgs extends runtime.Types.Extensions.Inter
     documentId: string
     content: string
     chunkIndex: number
+    lexicalText: string | null
+    lexicalVersion: string | null
+    exactTokens: string[]
   }, ExtArgs["result"]["documentChunk"]>
   composites: {}
 }
@@ -785,6 +873,9 @@ export interface DocumentChunkFieldRefs {
   readonly documentId: Prisma.FieldRef<"DocumentChunk", 'String'>
   readonly content: Prisma.FieldRef<"DocumentChunk", 'String'>
   readonly chunkIndex: Prisma.FieldRef<"DocumentChunk", 'Int'>
+  readonly lexicalText: Prisma.FieldRef<"DocumentChunk", 'String'>
+  readonly lexicalVersion: Prisma.FieldRef<"DocumentChunk", 'String'>
+  readonly exactTokens: Prisma.FieldRef<"DocumentChunk", 'String[]'>
 }
     
 

@@ -10,6 +10,7 @@ import {
   START,
   StateGraph,
 } from '@langchain/langgraph';
+import type { StructuredToolInterface } from '@langchain/core/tools';
 import { ToolNode } from '@langchain/langgraph/prebuilt';
 import type { ChatOpenAI } from '@langchain/openai';
 import { createChatModel } from '../model.factory.js';
@@ -97,10 +98,51 @@ const ANALYST_SYSTEM_PROMPT = `你是资深需求分析师，擅长把一句话�
 忠于已有信息，不要编造需求中不存在的内容。`;
 
 /**
+ * 把 MCP 工具追加进 System Prompt。
+ *
+ * 为什么不能只依赖 bindTools？
+ * 工具定义只告诉模型「函数签名」，而「什么时候该用、为什么值得用」属于策略，
+ * 写在提示词里更稳定。尤其 MCP 工具名（如 mcp_analyze_completeness）对模型是陌生的，
+ * 需要一句人话说明它的用途，否则模型倾向于完全不调用。
+ *
+ * 没有额外工具时直接返回原提示词，保持单机/测试场景的行为与之前完全一致。
+ */
+function buildAnalystSystemPrompt(
+  extraTools: StructuredToolInterface[],
+): string {
+  if (extraTools.length === 0) {
+    return ANALYST_SYSTEM_PROMPT;
+  }
+
+  const toolLines = extraTools.map(
+    (tool) => `- ${tool.name}：${summarize(tool.description)}`,
+  );
+
+  const section = [
+    '## MCP 扩展工具',
+    '以下工具来自外部 MCP Server，用于结构化自检；按需调用，不要为了调用而调用：',
+    ...toolLines,
+    '',
+    '## 工作规则',
+  ].join('\n');
+
+  return ANALYST_SYSTEM_PROMPT.replace('## 工作规则', section);
+}
+
+/** 工具描述可能很长（尤其是 MCP Server 里写的完整契约），提示词里只保留一句摘要。 */
+function summarize(description: string | undefined): string {
+  const text = (description ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > 120 ? `${text.slice(0, 120)}…` : text || '（无描述）';
+}
+
+
+/**
  * 构建并编译「需求分析」ReAct 子图。
  *
- * @param model     共享的 ChatOpenAI 单例（内部会 bindTools(analysisTools)）。
- * @param onNodeRun 可选观测回调：每进入一个节点就上报节点名，便于测试与排查「路径是否正常」。
+ * @param model      共享的 ChatOpenAI 单例（内部会 bindTools）。
+ * @param onNodeRun  可选观测回调：每进入一个节点就上报节点名，便于测试与排查「路径是否正常」。
+ * @param extraTools 额外工具（通常来自 MCP Server）。它们会和内置分析工具一起
+ *                   交给模型与 ToolNode——绑定、执行走同一套机制，模型无需区分来源。
  *
  * 之所以 model 用注入（而非在内部 createChatModel）：
  * 全项目遵循「模型只创建一次」；同时让单元/集成测试能替换为假模型。
@@ -108,13 +150,19 @@ const ANALYST_SYSTEM_PROMPT = `你是资深需求分析师，擅长把一句话�
 export function createAnalysisSubGraph(
   model: ChatOpenAI = createChatModel(),
   onNodeRun?: AnalysisSubgraphListener,
+  extraTools: StructuredToolInterface[] = [],
 ) {
+  // 内置工具 + 外部（MCP）工具合并成一份清单：
+  // bindTools 用它告诉模型「有哪些工具」，ToolNode 用同一份清单执行 tool_calls。
+  const tools = [...analysisTools, ...extraTools];
+  const systemPrompt = buildAnalystSystemPrompt(extraTools);
+
   // bindTools 只把「有哪些工具」告知模型（附着在请求上），并不会执行任何工具。
-  const modelWithTools = model.bindTools(analysisTools);
+  const modelWithTools = model.bindTools(tools);
 
   // ToolNode 是官方预置节点：它读取最后一条 AIMessage 里的 tool_calls，
   // 逐个执行对应工具，并把结果打包成 ToolMessage 返回。我们无需手写工具分发逻辑。
-  const toolNode = new ToolNode(analysisTools);
+  const toolNode = new ToolNode(tools);
 
   return (
     new StateGraph(AnalysisSubgraphState)
@@ -123,7 +171,7 @@ export function createAnalysisSubGraph(
         logNode(onNodeRun, 'agent');
 
         const response = (await modelWithTools.invoke([
-          new SystemMessage(ANALYST_SYSTEM_PROMPT),
+          new SystemMessage(systemPrompt),
           ...state.messages,
         ])) as AIMessage;
 

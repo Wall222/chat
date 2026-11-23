@@ -3,7 +3,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import type { Conversation } from '../generated/prisma/client.js';
+import { Prisma, type Conversation } from '../generated/prisma/client.js';
+import type { UIFlowState } from '../llm/ui-protocol/ui-flow.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 
 /** 未显式指定标题时使用的默认值。 */
@@ -92,5 +93,47 @@ export class ConversationService {
     await this.findById(conversationId, userId);
 
     await this.prisma.conversation.delete({ where: { id: conversationId } });
+  }
+
+  /**
+   * 读取会话进行中的交互流程状态。
+   *
+   * 返回 null 表示「没有进行中的流程」——调用方（action 入口）据此拒绝非法操作，
+   * 而不是把一次孤立的点击当成 idle 阶段重新开始流程。
+   */
+  async getInteractionState(
+    conversationId: string,
+  ): Promise<UIFlowState | null> {
+    const conversation = await this.prisma.conversation.findUnique({
+      where: { id: conversationId },
+      select: { interactionState: true },
+    });
+
+    if (!conversation || conversation.interactionState == null) {
+      return null;
+    }
+
+    return conversation.interactionState as unknown as UIFlowState;
+  }
+
+  /**
+   * 写入或清空交互流程状态。
+   *
+   * 清空时必须用 Prisma.DbNull（数据库 NULL）而不是 JSON 的 null：
+   * 二者在 JSONB 列里语义不同，若写成 JSON null，getInteractionState 的存在性判断会误判为「有流程」。
+   */
+  async setInteractionState(
+    conversationId: string,
+    state: UIFlowState | null,
+  ): Promise<void> {
+    await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: {
+        interactionState:
+          state === null
+            ? Prisma.DbNull
+            : (state as unknown as Prisma.InputJsonValue),
+      },
+    });
   }
 }

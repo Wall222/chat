@@ -47,3 +47,8 @@ export type DocumentChunk = Prisma.DocumentChunkModel
  * 
  */
 export type TaskEvent = Prisma.TaskEventModel
+/**
+ * Model AnalysisRun
+ * 
+ */
+export type AnalysisRun = Prisma.AnalysisRunModel

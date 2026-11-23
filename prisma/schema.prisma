@@ -76,6 +76,11 @@ model Conversation {
   // @updatedAt 由 Prisma 在每次写入时自动维护，无需业务代码手动赋值。
   updatedAt DateTime @updatedAt
 
+  // 当前进行中的「会话内 AI 交互」流程状态（见 conversation-interaction.service.ts）。
+  // 用可空 Json 而非独立表：一个会话至多一条进行中的流程（1:1），无需 join。
+  // 结构：{ stage, requirementType?, requirementTypeLabel?, details? }；无流程时为数据库 NULL。
+  interactionState Json?
+
   // 一对多：删除会话时消息一并清理（在数据库层通过外键 ON DELETE CASCADE 实现）。
   messages Message[]
 
@@ -131,6 +136,13 @@ model DocumentChunk {
   content    String
   // 分片在原文档中的顺序，用于溯源时还原上下文。
   chunkIndex Int
+  // 中文 bigram 词法文本（空格分隔），供 to_tsvector('simple', ...) + GIN 索引使用。
+  // 与查询端共用 lexical-tokenizer，保证入库/召回口径一致。
+  lexicalText    String?
+  // 词法算法版本；回填任务与「是否允许默认启用 hybrid」都以它为准。
+  lexicalVersion String?
+  // 从正文提取的完整编号（如 REQ-2026-001），用于精确召回；GIN 数组索引在 SQL 迁移中维护。
+  exactTokens    String[] @default([])
   // pgvector 的 vector 类型。Prisma 目前无法原生表达该类型，
   // 因此用 Unsupported() 声明：Prisma 会选择性地「忽略」它（不参与类型生成与普通查询），
   // 实际读写需要走 $queryRaw / $executeRaw 的原生 SQL。
@@ -162,4 +174,30 @@ model TaskEvent {
   // 典型查询是「某用户的未读事件」，因此按 userId 建索引。
   @@index([userId])
   @@map("task_events")
+}
+
+// 分析运行记录表：每次多 Agent 分析的「事后可回放」快照。
+// 只存运行元数据与步骤轨迹，不存用户原文 / 完整报告，避免把业务内容
+// 复制进审计表扩大泄露面；需要正文时仍从 messages 表读取。
+model AnalysisRun {
+  id             String   @id @default(uuid())
+  conversationId String
+  userId         String
+  // completed / need_clarification / failed
+  status         String
+  // analyze / query / chat；分类未完成时为空。
+  intent         String?
+  // manual_review / internal_react / null
+  fallback       String?
+  errorCode      String?
+  errorMessage   String?
+  // 节点级步骤轨迹：agent / status / durationMs / error。
+  steps          Json?
+  durationMs     Int
+  createdAt      DateTime @default(now())
+
+  // 会话回放按 conversationId 查；用户维度审计按 userId 查。
+  @@index([conversationId])
+  @@index([userId])
+  @@map("analysis_runs")
 }

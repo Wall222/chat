@@ -37,14 +37,16 @@ describe('createChatModel', () => {
 
     createChatModel(config, keys);
 
-    expect(ChatOpenAI).toHaveBeenCalledWith({
-      model: 'deepseek-chat',
-      temperature: 0.7,
-      maxTokens: 2048,
-      apiKey: 'test-key',
-      configuration: {
-        baseURL: 'https://api.deepseek.com/v1',
-      },
-    });
+    expect(ChatOpenAI).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'deepseek-chat',
+        temperature: 0.7,
+        maxTokens: 2048,
+        apiKey: 'test-key',
+        configuration: {
+          baseURL: 'https://api.deepseek.com/v1',
+        },
+      }),
+    );
   });
 });

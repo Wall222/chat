@@ -46,6 +46,7 @@ export type ConversationCountAggregateOutputType = {
   title: number
   createdAt: number
   updatedAt: number
+  interactionState: number
   _all: number
 }
 
@@ -72,6 +73,7 @@ export type ConversationCountAggregateInputType = {
   title?: true
   createdAt?: true
   updatedAt?: true
+  interactionState?: true
   _all?: true
 }
 
@@ -153,6 +155,7 @@ export type ConversationGroupByOutputType = {
   title: string
   createdAt: Date
   updatedAt: Date
+  interactionState: runtime.JsonValue | null
   _count: ConversationCountAggregateOutputType | null
   _min: ConversationMinAggregateOutputType | null
   _max: ConversationMaxAggregateOutputType | null
@@ -182,6 +185,7 @@ export type ConversationWhereInput = {
   title?: Prisma.StringFilter<"Conversation"> | string
   createdAt?: Prisma.DateTimeFilter<"Conversation"> | Date | string
   updatedAt?: Prisma.DateTimeFilter<"Conversation"> | Date | string
+  interactionState?: Prisma.JsonNullableFilter<"Conversation">
   messages?: Prisma.MessageListRelationFilter
 }
 
@@ -191,6 +195,7 @@ export type ConversationOrderByWithRelationInput = {
   title?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
   updatedAt?: Prisma.SortOrder
+  interactionState?: Prisma.SortOrderInput | Prisma.SortOrder
   messages?: Prisma.MessageOrderByRelationAggregateInput
 }
 
@@ -203,6 +208,7 @@ export type ConversationWhereUniqueInput = Prisma.AtLeast<{
   title?: Prisma.StringFilter<"Conversation"> | string
   createdAt?: Prisma.DateTimeFilter<"Conversation"> | Date | string
   updatedAt?: Prisma.DateTimeFilter<"Conversation"> | Date | string
+  interactionState?: Prisma.JsonNullableFilter<"Conversation">
   messages?: Prisma.MessageListRelationFilter
 }, "id">
 
@@ -212,6 +218,7 @@ export type ConversationOrderByWithAggregationInput = {
   title?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
   updatedAt?: Prisma.SortOrder
+  interactionState?: Prisma.SortOrderInput | Prisma.SortOrder
   _count?: Prisma.ConversationCountOrderByAggregateInput
   _max?: Prisma.ConversationMaxOrderByAggregateInput
   _min?: Prisma.ConversationMinOrderByAggregateInput
@@ -226,6 +233,7 @@ export type ConversationScalarWhereWithAggregatesInput = {
   title?: Prisma.StringWithAggregatesFilter<"Conversation"> | string
   createdAt?: Prisma.DateTimeWithAggregatesFilter<"Conversation"> | Date | string
   updatedAt?: Prisma.DateTimeWithAggregatesFilter<"Conversation"> | Date | string
+  interactionState?: Prisma.JsonNullableWithAggregatesFilter<"Conversation">
 }
 
 export type ConversationCreateInput = {
@@ -234,6 +242,7 @@ export type ConversationCreateInput = {
   title: string
   createdAt?: Date | string
   updatedAt?: Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
   messages?: Prisma.MessageCreateNestedManyWithoutConversationInput
 }
 
@@ -243,6 +252,7 @@ export type ConversationUncheckedCreateInput = {
   title: string
   createdAt?: Date | string
   updatedAt?: Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
   messages?: Prisma.MessageUncheckedCreateNestedManyWithoutConversationInput
 }
 
@@ -252,6 +262,7 @@ export type ConversationUpdateInput = {
   title?: Prisma.StringFieldUpdateOperationsInput | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
   messages?: Prisma.MessageUpdateManyWithoutConversationNestedInput
 }
 
@@ -261,6 +272,7 @@ export type ConversationUncheckedUpdateInput = {
   title?: Prisma.StringFieldUpdateOperationsInput | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
   messages?: Prisma.MessageUncheckedUpdateManyWithoutConversationNestedInput
 }
 
@@ -270,6 +282,7 @@ export type ConversationCreateManyInput = {
   title: string
   createdAt?: Date | string
   updatedAt?: Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
 }
 
 export type ConversationUpdateManyMutationInput = {
@@ -278,6 +291,7 @@ export type ConversationUpdateManyMutationInput = {
   title?: Prisma.StringFieldUpdateOperationsInput | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
 }
 
 export type ConversationUncheckedUpdateManyInput = {
@@ -286,6 +300,7 @@ export type ConversationUncheckedUpdateManyInput = {
   title?: Prisma.StringFieldUpdateOperationsInput | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
 }
 
 export type ConversationCountOrderByAggregateInput = {
@@ -294,6 +309,7 @@ export type ConversationCountOrderByAggregateInput = {
   title?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
   updatedAt?: Prisma.SortOrder
+  interactionState?: Prisma.SortOrder
 }
 
 export type ConversationMaxOrderByAggregateInput = {
@@ -337,6 +353,7 @@ export type ConversationCreateWithoutMessagesInput = {
   title: string
   createdAt?: Date | string
   updatedAt?: Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
 }
 
 export type ConversationUncheckedCreateWithoutMessagesInput = {
@@ -345,6 +362,7 @@ export type ConversationUncheckedCreateWithoutMessagesInput = {
   title: string
   createdAt?: Date | string
   updatedAt?: Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
 }
 
 export type ConversationCreateOrConnectWithoutMessagesInput = {
@@ -369,6 +387,7 @@ export type ConversationUpdateWithoutMessagesInput = {
   title?: Prisma.StringFieldUpdateOperationsInput | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
 }
 
 export type ConversationUncheckedUpdateWithoutMessagesInput = {
@@ -377,6 +396,7 @@ export type ConversationUncheckedUpdateWithoutMessagesInput = {
   title?: Prisma.StringFieldUpdateOperationsInput | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
+  interactionState?: Prisma.NullableJsonNullValueInput | runtime.InputJsonValue
 }
 
 
@@ -416,6 +436,7 @@ export type ConversationSelect<ExtArgs extends runtime.Types.Extensions.Internal
   title?: boolean
   createdAt?: boolean
   updatedAt?: boolean
+  interactionState?: boolean
   messages?: boolean | Prisma.Conversation$messagesArgs<ExtArgs>
   _count?: boolean | Prisma.ConversationCountOutputTypeDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["conversation"]>
@@ -426,6 +447,7 @@ export type ConversationSelectCreateManyAndReturn<ExtArgs extends runtime.Types.
   title?: boolean
   createdAt?: boolean
   updatedAt?: boolean
+  interactionState?: boolean
 }, ExtArgs["result"]["conversation"]>
 
 export type ConversationSelectUpdateManyAndReturn<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetSelect<{
@@ -434,6 +456,7 @@ export type ConversationSelectUpdateManyAndReturn<ExtArgs extends runtime.Types.
   title?: boolean
   createdAt?: boolean
   updatedAt?: boolean
+  interactionState?: boolean
 }, ExtArgs["result"]["conversation"]>
 
 export type ConversationSelectScalar = {
@@ -442,9 +465,10 @@ export type ConversationSelectScalar = {
   title?: boolean
   createdAt?: boolean
   updatedAt?: boolean
+  interactionState?: boolean
 }
 
-export type ConversationOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "userId" | "title" | "createdAt" | "updatedAt", ExtArgs["result"]["conversation"]>
+export type ConversationOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "userId" | "title" | "createdAt" | "updatedAt" | "interactionState", ExtArgs["result"]["conversation"]>
 export type ConversationInclude<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = {
   messages?: boolean | Prisma.Conversation$messagesArgs<ExtArgs>
   _count?: boolean | Prisma.ConversationCountOutputTypeDefaultArgs<ExtArgs>
@@ -463,6 +487,7 @@ export type $ConversationPayload<ExtArgs extends runtime.Types.Extensions.Intern
     title: string
     createdAt: Date
     updatedAt: Date
+    interactionState: runtime.JsonValue | null
   }, ExtArgs["result"]["conversation"]>
   composites: {}
 }
@@ -892,6 +917,7 @@ export interface ConversationFieldRefs {
   readonly title: Prisma.FieldRef<"Conversation", 'String'>
   readonly createdAt: Prisma.FieldRef<"Conversation", 'DateTime'>
   readonly updatedAt: Prisma.FieldRef<"Conversation", 'DateTime'>
+  readonly interactionState: Prisma.FieldRef<"Conversation", 'Json'>
 }
     
 

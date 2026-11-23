@@ -3,10 +3,26 @@ llm:
   temperature: 0.7
   maxTokens: 2048
 retrieval:
-  enabled: false
-  topK: 4
+  # 会话是否自动注入文档检索（显式 /api/search 不受影响）。
+  enabled: true
+  # 会话最终返回条数。
+  topK: 3
+  # vector=纯向量基线；hybrid=向量+中文词法+编号，RRF 融合；hybrid_rerank=再加本地重排。
+  mode: vector
+  # 各路召回候选数与融合上限。
+  vectorTopK: 20
+  lexicalTopK: 20
+  exactTopK: 10
+  candidateLimit: 30
+  rrfK: 60
+  # 本地重排请求超时（毫秒）；未部署 reranker 时 hybrid_rerank 会降级为 RRF。
+  rerankTimeoutMs: 3000
 tools:
   enabled: false
 features:
   stream: true
   batch: true
+  # true：需求分析环节使用 Deep Agent；false：回退到内置 ReAct 子图
+  deepAnalysis: true
+  # 仅当 deepAnalysis=false 时生效：true 使用 Supervisor + 多专家子图
+  expertAnalysis: false

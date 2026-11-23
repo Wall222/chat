@@ -1,13 +1,17 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module.js';
 import { AdvancedModule } from '../llm/advanced.module.js';
+import { LlmModule } from '../llm/llm.module.js';
 import { SseModule } from '../sse/sse.module.js';
 import { ChunkService } from './chunk.service.js';
 import { DocumentController } from './document.controller.js';
 import { DocumentService } from './document.service.js';
 import { DocumentEmbeddingService } from './embedding.service.js';
+import { LexicalRetrieverService } from './lexical-retriever.service.js';
+import { RerankerService } from './reranker.service.js';
 import { SearchController } from './search.controller.js';
 import { SearchService } from './search.service.js';
+import { VectorRetrieverService } from './vector-retriever.service.js';
 
 /**
  * 文档模块：把「上传存储 + 后台解析/分块/向量化 + 语义检索 + 认证」组装成一条完整链路。
@@ -29,12 +33,19 @@ import { SearchService } from './search.service.js';
  *   DocumentService         → ChunkService + PrismaService
  */
 @Module({
-  imports: [AuthModule, AdvancedModule, SseModule],
+  // LlmModule 直接引入：RerankerService / SearchService 需要注入 LANGCHAIN_CONFIG，
+  // 而 AdvancedModule 不转发该 provider。
+  imports: [AuthModule, AdvancedModule, LlmModule, SseModule],
   controllers: [DocumentController, SearchController],
   providers: [
     DocumentService,
     ChunkService,
     DocumentEmbeddingService,
+    // 混合检索三件套：向量召回 / 词法+编号召回 / 本地重排客户端。
+    // 它们都由 SearchService 编排，自身不直接暴露给控制器。
+    VectorRetrieverService,
+    LexicalRetrieverService,
+    RerankerService,
     SearchService,
   ],
   exports: [

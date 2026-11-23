@@ -3,18 +3,23 @@ import {
   SystemMessage,
   type BaseMessage,
 } from '@langchain/core/messages';
+import type { StructuredToolInterface } from '@langchain/core/tools';
 import {
   Annotation,
   END,
   MessagesAnnotation,
   START,
   StateGraph,
+  type BaseCheckpointSaver,
 } from '@langchain/langgraph';
 import type { ChatOpenAI } from '@langchain/openai';
 import { z } from 'zod';
 import { createSubAgents, type SubAgents } from '../agents/sub-agents.js';
 import { createChatModel } from '../model.factory.js';
+import type { AnalysisStreamSink } from '../streaming.js';
 import { createAnalysisSubGraph } from './analysis-subgraph.js';
+import type { ExpertName } from './experts.js';
+import { createSummarySubGraph } from './summary-subgraph.js';
 
 /**
  * 「需求分析」流程的 LangGraph 版本（含意图路由）。
@@ -29,7 +34,9 @@ import { createAnalysisSubGraph } from './analysis-subgraph.js';
  * 关键设计：
  *   - classifier 节点先用结构化输出判断意图（analyze/query/chat），失败则降级为关键词匹配；
  *   - routeByIntent 只负责「读 intent → 选下一个节点」，业务判断与路由解耦；
- *   - query/chat 走轻量直答，避免为一次寒暄跑完整条多 Agent 分析链（省时省 token）。
+ *   - query/chat 走轻量直答，避免为一次寒暄跑完整条多 Agent 分析链（省时省 token）；
+ *   - summaryStep 是一个 Critic-Refine 子图（actor → critic → refine → critic，见 summary-subgraph.ts）：
+ *     先生成综合报告，再按硬性标准评审，不通过则按意见修订并复审，直到通过或达到修订上限（MAX_REVISIONS）。
  */
 
 /** 子 Agent / 处理器产出的结构化结果：字段由提示词约定，这里只约束到「对象」这一层。 */
@@ -74,6 +81,29 @@ export interface AnalysisNodeRun {
 export type AnalysisNodeListener = (run: AnalysisNodeRun) => void;
 
 /**
+ * analysisStep 的产物契约。
+ *
+ * 主图只关心两件事：分析结论文本、以及子流程里发生了多少轮工具调用。
+ * 把契约收敛到这两个字段，内置 ReAct 子图与外部 Deep Agent 才能互换——
+ * 主图不需要知道结论是 ToolNode 循环产出的，还是 deepagents 的自主循环产出的。
+ */
+export interface AnalysisRunResult {
+  analysisResult: string;
+  toolLoopCount: number;
+}
+
+/**
+ * 外部分析执行器（当前由 DeepAnalysisService 实现）。
+ *
+ * 为什么用「函数」而不是直接依赖某个 Service 类型？
+ * 因为图是纯函数式的：它只认识「给我 messages，还我结论」这个最小接口。
+ * 这样单元测试可以塞一个假执行器，NestJS 侧也能自由替换实现，不必把 DI 容器带进图里。
+ */
+export type AnalysisRunner = (
+  messages: BaseMessage[],
+) => Promise<AnalysisRunResult>;
+
+/**
  * 图的状态定义。
  *
  * 字段说明：
@@ -84,7 +114,9 @@ export type AnalysisNodeListener = (run: AnalysisNodeRun) => void;
  *   analysisResult—— ReAct 子图产出的分析结论（Markdown 文本）；
  *   toolLoopCount —— ReAct 子图的工具调用轮次计数（与子图共享的键）；
  *   risk          —— risk     Agent 的产物（风险评估）；
- *   summary       —— 最终产物（分析报告；query/chat 时兼容旧接口也写这里）；
+ *   summary       —— 最终产物（综合报告；query/chat 时兼容旧接口也写这里）；
+ *   critique      —— Critic-Refine 子图的评审意见（覆盖型，空串表示通过）；
+ *   reviseCount   —— Critic-Refine 子图的修订次数（覆盖型，用于硬上限检查）；
  *   queryResponse —— query 意图的直答内容；
  *   chatResponse  —— chat  意图的直答内容。
  *
@@ -111,6 +143,27 @@ export const RequirementAnalysisState = Annotation.Root({
   }),
   risk: Annotation<AgentPayload>(),
   summary: Annotation<string>(),
+  // ── 以下字段供「Supervisor + 多专家」分析子图（experts.ts）使用 ──
+  // 与 experts.ts 的 AnalysisSupervisorState 保持同名：若将来把该子图「直接挂」成
+  // 主图节点（而非现在的「节点内手动 invoke」），只有「主/子图都定义」的键才会传递。
+  activeExperts: Annotation<ExpertName[]>({
+    reducer: (_previous, next) => next,
+    default: () => [],
+  }),
+  functionalResult: Annotation<string>(),
+  performanceResult: Annotation<string>(),
+  securityResult: Annotation<string>(),
+  complianceResult: Annotation<string>(),
+  // Critic-Refine 子图与主图共享的两个键。
+  // 与 intent 同理：v1.4 的 default 必须配合 reducer 才生效，故显式给「后写覆盖」reducer + default。
+  critique: Annotation<string>({
+    reducer: (_previous, next) => next,
+    default: () => '',
+  }),
+  reviseCount: Annotation<number>({
+    reducer: (_previous, next) => next,
+    default: () => 0,
+  }),
   queryResponse: Annotation<string>(),
   chatResponse: Annotation<string>(),
 });
@@ -130,6 +183,8 @@ export interface RunAnalysisGraphOutput {
   toolLoopCount?: number;
   risk?: AgentPayload;
   summary?: string;
+  critique?: string;
+  reviseCount?: number;
   queryResponse?: string;
   chatResponse?: string;
 }
@@ -148,6 +203,48 @@ type AnalysisStateValue = typeof RequirementAnalysisState.State;
 export interface AnalysisGraphDeps {
   model: ChatOpenAI;
   agents: SubAgents;
+  /**
+   * 额外工具（通常来自 MCP Server）。它们只会挂到 analysis 子图的 ReAct 循环里，
+   * 与内置的 search_requirement / check_conflicts 共用同一套绑定与执行机制。
+   */
+  extraTools?: StructuredToolInterface[];
+  /**
+   * 流式出口。只有「面向用户的最终回答」会流式输出：
+   *   - query / chat 意图的直答；
+   *   - analyze 意图下 summary 子图生成的综合报告。
+   * extract / clarify / analysis / risk 的中间产物不对外流式（避免多路 token 混杂）。
+   */
+  stream?: AnalysisStreamSink;
+  /**
+   * 可选的外部分析执行器（方案 B：Deep Agent）。
+   *
+   * 传了就由它执行 analysisStep，内置的 ReAct 子图只构建、不执行（或无 runner 时才执行）；
+   * 不传则保持原有行为——这样老调用方与全部既有测试都不需要改。
+   */
+  analysisRunner?: AnalysisRunner;
+  /**
+   * 外层执行器（Deep Agent / 多专家）运行期失败时的回调。
+   *
+   * 图在 analysisStep 里捕获执行器异常后**不向上抛**，而是记录一次回调并继续走
+   * 内置 ReAct 子图。这样单节点故障不会让整轮分析失败，调用方也能知道
+   * 「这次报告来自回退路径」。
+   */
+  onAnalysisFallback?: (error: unknown) => void;
+  /**
+   * 可选的持久化器（练习题 3）。
+   *
+   * 传入后图会按 `configurable.thread_id` 读写 checkpoint：同一 thread_id 的多次 invoke
+   * 共享同一份 State（messages 会按 reducer 继续追加）。
+   * 不传则保持原行为——每次 invoke 都是一次独立执行，会话记忆仍由 DbChatMessageHistory 负责。
+   *
+   * ⚠️ 开启前先想清楚「谁拥有对话历史」：
+   *   - checkpointer 存的是「图状态」，本图的节点不会把 AI 回复写入 messages，
+   *     所以 checkpoint 里的 messages 只有用户输入，并不是完整的对话记录；
+   *   - PostgreSQL 消息表才是完整事实（含助手回复）。两套都开而又都往状态里塞历史，
+   *     就会出现「同一段历史被重复拼接」和「两份真相不一致」的问题。
+   * 因此这里只提供能力，默认不启用；生产记忆仍以数据库为唯一真相。
+   */
+  checkpointer?: BaseCheckpointSaver;
 }
 
 /**
@@ -226,10 +323,31 @@ export function createAnalysisGraph(
   deps: AnalysisGraphDeps,
   onNodeRun?: AnalysisNodeListener,
 ) {
-  const { model, agents } = deps;
+  const {
+    model,
+    agents,
+    extraTools = [],
+    stream,
+    analysisRunner,
+    onAnalysisFallback,
+    checkpointer,
+  } = deps;
+
+  // query / chat 直答共用的 token 回调。
+  // 包成局部箭头函数而不是直接传 `stream?.onToken`：避免方法裸引用丢失 this，
+  // 同时在没有流式出口时保持 undefined（让 runHandler 走 invoke）。
+  const onToken = stream?.onToken
+    ? (chunk: string) => stream.onToken?.(chunk)
+    : undefined;
 
   // 分析子图只编译一次，供 analysisStep 节点复用（避免每次调用都重新编译图）。
-  const analysisSubGraph = createAnalysisSubGraph(model);
+  // MCP 工具只在这一层挂载：它们是 ReAct 行动阶段的「外部数据源」，
+  // 后续的 risk / summary 只消费分析结论，不需要再次绑定工具。
+  // 注意这里**不**传 stream：分析结论是中间产物，不直接展示给用户。
+  const analysisSubGraph = createAnalysisSubGraph(model, undefined, extraTools);
+  // Critic-Refine 子图同理：编译一次，供 summaryStep 节点复用。
+  // stream 在这里注入，因为 summary 就是最终展示给用户的报告。
+  const summarySubGraph = createSummarySubGraph(model, stream);
 
   return (
     new StateGraph(RequirementAnalysisState)
@@ -271,6 +389,7 @@ export function createAnalysisGraph(
             model,
             QUERY_SYSTEM_PROMPT,
             requirementInput(state.messages),
+            onToken,
           );
           // 同时写 summary 以兼容旧接口：调用方若只读 summary，也能拿到本次回复。
           return { queryResponse: content, summary: content };
@@ -284,6 +403,7 @@ export function createAnalysisGraph(
             model,
             CHAT_SYSTEM_PROMPT,
             requirementInput(state.messages),
+            onToken,
           );
           return { chatResponse: content, summary: content };
         }),
@@ -319,7 +439,19 @@ export function createAnalysisGraph(
       .addNode(
         'analysisStep',
         wrapNode('analysis', onNodeRun, async (state) => {
-          // 分析步骤改由 ReAct 子图完成：模型可先调用工具（查需求详情 / 检测冲突）再产出结论。
+          // 方案 B/C：配置开启时，由外部执行器（Deep Agent / 多专家）完成这一环节。
+          // 它内部可能有自己的规划、子 Agent 与工具循环，主图只接收收敛后的两个字段。
+          if (analysisRunner) {
+            try {
+              return await analysisRunner(state.messages);
+            } catch (error) {
+              // 执行器失败自动回退到内置 ReAct：只丢失「更自主的分析方式」，
+              // 不丢失整轮需求分析。回调用于日志与最终结果的 fallback 标记。
+              onAnalysisFallback?.(error);
+            }
+          }
+
+          // 默认路径：内置 ReAct 子图。模型可先调用工具（查需求详情 / 检测冲突）再产出结论。
           // 这里用「在节点内调用子图」的方式，只把子图的最终产物（analysisResult / toolLoopCount）
           // 合并回主图，而**不**把子图内部的 messages 带回来——否则主图 messages 会被重复追加。
           const result = await analysisSubGraph.invoke({
@@ -349,15 +481,25 @@ export function createAnalysisGraph(
       .addNode(
         'summaryStep',
         wrapNode('summary', onNodeRun, async (state) => {
-          // summary 输出的是「给人看的 Markdown」而非 JSON，因此不做 parseJsonOutput。
-          const summary = await agents.summaryAgent.invoke({
-            input: requirementInput(state.messages),
-            extracted: toJsonText(state.extracted),
-            // analysisResult 已是 Markdown 文本，直接透传给汇总 Agent。
-            analysis: state.analysisResult ?? '',
-            risk: toJsonText(state.risk),
+          // 综合报告改由 Critic-Refine 子图产出：actor（生成初版）→ critic（评审）
+          // → 未通过则 refine（修订）→ 再评审，直到通过或达到修订上限。
+          // 与 analysisStep 一致，采用「在节点内调用子图」的方式：只把子图的最终产物
+          // （summary / critique / reviseCount）合并回主图，避免子图内部 messages 污染主图。
+          const result = await summarySubGraph.invoke({
+            messages: state.messages,
+            extracted: state.extracted,
+            analysisResult: state.analysisResult,
+            risk: state.risk,
+            summary: state.summary,
+            critique: state.critique,
+            reviseCount: state.reviseCount,
           });
-          return { summary };
+
+          return {
+            summary: result.summary,
+            critique: result.critique,
+            reviseCount: result.reviseCount,
+          };
         }),
       )
       // 入口边：START → classifier。
@@ -374,7 +516,8 @@ export function createAnalysisGraph(
       // 查询 / 闲聊各自直达终点。
       .addEdge('queryHandler', END)
       .addEdge('chatHandler', END)
-      .compile()
+      // checkpointer 可选：传了才按 thread_id 存取状态；不传等价于原来的无持久化编译。
+      .compile({ checkpointer })
   );
 }
 
@@ -404,15 +547,25 @@ export function routeByIntent(
  * @param input 本轮用户输入。
  * @param deps  可选依赖；不传时按「模型工厂 → 五个 Agent」现场构建默认实现，
  *              便于脚本 / 演示直接调用；在 NestJS 容器内应显式传入容器里的 model 与 agents。
+ * @param threadId 可选的会话标识。当 deps 里带了 checkpointer 时，它会被映射为
+ *              LangGraph 的 `configurable.thread_id`（本项目即 conversationId），
+ *              同一 threadId 的多次调用共享同一份图状态；不传时每次调用独立执行。
  */
 export async function runAnalysisGraph(
   input: string,
   deps: AnalysisGraphDeps = createDefaultDeps(),
+  threadId?: string,
 ): Promise<RunAnalysisGraphOutput> {
   const graph = createAnalysisGraph(deps);
   // 图以「状态」为输入：把「一段文本」规约成一条 HumanMessage 放进 messages，
   // 后续节点统一从 messages 取本轮输入，而不是各自散落地维护一个变量。
-  return graph.invoke({ messages: [new HumanMessage(input)] });
+  // 有 threadId 时作为运行时配置传入——只有挂了 checkpointer 才会真正生效。
+  return threadId
+    ? graph.invoke(
+        { messages: [new HumanMessage(input)] },
+        { configurable: { thread_id: threadId } },
+      )
+    : graph.invoke({ messages: [new HumanMessage(input)] });
 }
 
 /** 默认依赖：共享同一个模型实例来构建五个子 Agent（避免出现两份模型）。 */
@@ -425,17 +578,36 @@ function createDefaultDeps(): AnalysisGraphDeps {
  * 调用「直答型」处理器：拼 [system, human] 两条消息，返回助手文本。
  *
  * query / chat 两个处理器结构完全同构，只是 system prompt 不同，因此抽成一个函数。
+ * 传入 onToken 时走真流式（model.stream），否则用一次性的 invoke：
+ * 这样无流式需求的调用方（测试、脚本）不必实现 stream，行为也与旧版一致。
  */
 async function runHandler(
   model: ChatOpenAI,
   systemPrompt: string,
   input: string,
+  onToken?: (chunk: string) => void,
 ): Promise<string> {
-  const response = await model.invoke([
-    new SystemMessage(systemPrompt),
-    new HumanMessage(input),
-  ]);
-  return messageText(response);
+  const messages = [new SystemMessage(systemPrompt), new HumanMessage(input)];
+
+  if (!onToken) {
+    const response = await model.invoke(messages);
+    return messageText(response);
+  }
+
+  let text = '';
+  const stream = await model.stream(messages);
+
+  for await (const chunk of stream) {
+    const delta = messageText(chunk);
+    if (delta.length === 0) {
+      continue;
+    }
+
+    text += delta;
+    onToken(delta);
+  }
+
+  return text;
 }
 
 /**
