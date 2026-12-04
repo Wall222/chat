@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Autix Chat",
+  title: "Wall-AI",
   description: "基于 LangChain + NestJS 的需求分析与多轮对话演示",
 };
 

@@ -15,7 +15,7 @@ export default function Home() {
 
   return (
     <div className="mx-auto w-full max-w-4xl px-4 py-12">
-      <h1 className="text-2xl font-semibold tracking-tight">Autix Chat</h1>
+      <h1 className="text-2xl font-semibold tracking-tight">Wall-AI</h1>
       <p className="mt-2 max-w-2xl text-sm text-neutral-500 dark:text-neutral-400">
         基于 NestJS + LangChain 的后端能力演示前端。当前覆盖核心产品功能：
         多轮会话聊天、需求结构化抽取与 AI UI 交互协议。

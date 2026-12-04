@@ -28,7 +28,7 @@ export function NavBar() {
     <header className="sticky top-0 z-10 border-b border-neutral-200 bg-white/80 backdrop-blur dark:border-neutral-800 dark:bg-neutral-950/80">
       <nav className="mx-auto flex h-14 w-full max-w-6xl items-center gap-6 px-4">
         <Link href="/" className="text-sm font-semibold tracking-tight">
-          Autix <span className="text-indigo-600 dark:text-indigo-400">Chat</span>
+          Wall-<span className="text-indigo-600 dark:text-indigo-400">AI</span>
         </Link>
 
         <div className="flex flex-1 items-center gap-1">
