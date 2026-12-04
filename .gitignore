@@ -60,3 +60,9 @@ Desktop.ini
 
 # generated share packages
 .trae-html-share-packages/
+
+# local scratch / personal files
+body.json
+*.docx
+\#\#\# 傅华伟 - 前端开发工程师.md
+.merge-backup/
