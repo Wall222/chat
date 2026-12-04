@@ -1,0 +1,13 @@
+{
+  // 复用仓库根部的共享编译配置：target ES2022 / module ESNext / moduleResolution Bundler。
+  // 基数里默认 noEmit=true（只做类型检查），这里改成可产出，供 `npm run build` 输出 dist。
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "noEmit": false,
+    // 显式声明 Node 类型：stdio 传输需要 process.exit / process.stdin 等 Node API。
+    "types": ["node"]
+  },
+  "include": ["src"]
+}

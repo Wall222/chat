@@ -1,0 +1,19 @@
+{
+  "name": "root",
+  "private": true,
+  "workspaces": ["clients/*", "services/*", "packages/*"],
+  "packageManager": "bun@1.4.2",
+  "trustedDependencies": ["sharp"],
+  "scripts": {
+    "dev": "turbo run dev --filter=@autix/chat --filter=@autix/chat-web",
+    "dev:chat-web": "turbo run dev --filter=@autix/chat-web",
+    "dev:chat": "turbo run dev --filter=@autix/chat",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "lint": "turbo run lint"
+  },
+  "devDependencies": {
+    "turbo": "^2.8.20",
+    "wait-on": "^9.0.5"
+  }
+}

@@ -1,0 +1,1253 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>项目全链路复盘手册</title><style>:root{color-scheme:light}
+body{margin:0;background:#fff;color:#1f2328;font:16px/1.8 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.doc{max-width:960px;margin:0 auto;padding:32px 24px 80px}
+h1{font-size:28px;border-bottom:1px solid #d0d7de;padding-bottom:12px}
+h2{font-size:22px;margin-top:40px;border-bottom:1px solid #eaeef2;padding-bottom:8px}
+h3{font-size:18px;margin-top:28px}
+a{color:#0969da;text-decoration:none}
+a:hover{text-decoration:underline}
+code{background:#f3f4f6;padding:2px 5px;border-radius:4px;font-size:14px}
+pre{background:#f6f8fa;padding:16px;border-radius:8px;overflow-x:auto}
+pre code{background:none;padding:0}
+table{border-collapse:collapse;display:block;overflow-x:auto;margin:16px 0}
+th,td{border:1px solid #d0d7de;padding:8px 12px;text-align:left;vertical-align:top}
+th{background:#f6f8fa}
+blockquote{border-left:4px solid #d0d7de;margin:0;padding:0 16px;color:#57606a}
+hr{border:none;border-top:1px solid #eaeef2;margin:32px 0}
+ul,ol{padding-left:24px}</style></head><body><main class="doc"><h1>项目全链路复盘手册（从结构到 Agent 数据流）</h1>
+<p>这份文档不是「第 N 章教程」，而是一次<strong>整体复盘</strong>。
+把散落在 20 多个文件里的知识，重新串成「一个进程、一条请求、一份数据」的完整故事。</p>
+<p>已有的逐章笔记在 <a href="langchain-learning-notes.md">langchain-learning-notes.md</a>（约 2900 行，按章节讲原理）。
+本文与它的分工如下。</p>
+<table>
+<thead>
+<tr>
+<th>文档</th>
+<th>回答的问题</th>
+<th>适合什么时候看</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>learning-notes</td>
+<td>这个 API/概念是什么？为什么这么写？</td>
+<td>学习某个具体知识点</td>
+</tr>
+<tr>
+<td><strong>本文</strong></td>
+<td>整个项目怎么转起来的？数据从哪来到哪去？</td>
+<td>复盘、串讲、面试前、改动前建立全局观</td>
+</tr>
+</tbody></table>
+<p>建议的读法（三遍法）如下。</p>
+<p><strong>第一遍只读第 0、4 章</strong>：建立「一条消息的旅程」这个主干。</p>
+<p><strong>第二遍读第 1、2、3、6、7 章</strong>：补齐进程启动、数据模型、分支链路。</p>
+<p><strong>第三遍读第 8、9、10 章</strong>：把概念升级成可复述的知识，并做实验验证。</p>
+<hr>
+<h2>0. 三分钟建立坐标</h2>
+<h3>0.1 这个项目是什么</h3>
+<p>一句话：<strong>一个「需求分析 Agent 工作台」</strong>。</p>
+<p>用户在网页里描述一条软件需求，后端会做以下几件事。</p>
+<p>• 判断这句话是「要分析新需求 / 查已有需求 / 闲聊」；</p>
+<p>• 如果是分析，就跑一条多 Agent 流水线：抽取 → 澄清 → 分析（可调工具）→ 风控 → 汇总；</p>
+<p>• 汇总环节还会被「评审 Agent」打回重写（最多 2 次）；</p>
+<p>• 全程用 SSE 把「当前跑到哪一步」和「最终报告的逐字输出」推给前端；</p>
+<p>• 对话、报告、交互状态全部落 PostgreSQL，刷新页面不丢；</p>
+<p>• 如果需求信息不足，会返回<strong>可交互组件</strong>（选择卡片 / 表单 / 确认框），用户点完再回到分析链路。</p>
+<p>它同时是一个教学项目：每一层都刻意保留了「两种实现」的对照（内存 vs 数据库、固定编排 vs 状态图、ReAct vs Deep Agent），方便理解取舍。</p>
+<h3>0.2 仓库里有五个&quot;角色&quot;</h3>
+<pre><code>d:\project\llm
+├─ clients/chat-web          Next.js 16 前端（3002）：登录、会话、流式渲染、组件渲染
+├─ services/chat             NestJS 后端（4001）：鉴权、会话、RAG、Agent 编排、SSE
+├─ services/mcp-requirement  独立 MCP Server 子进程：需求完整性/复杂度/冲突/用户故事工具
+├─ packages/contracts        跨端共享的最小契约（如 RequirementResult）
+└─ infra/compose             Docker 编排（chat / chat-web / postgres(pgvector) 等）
+</code></pre>
+<p>根目录用 Bun Workspaces + Turborepo 管多包。
+<a href="../package.json">package.json</a> 的 <code>workspaces</code> 决定包边界，<a href="../turbo.json">turbo.json</a> 决定任务依赖（<code>build</code> 依赖上游 <code>^build</code>，<code>dev</code> 持久化不缓存）。
+本地包用 <code>workspace:*</code> 互相引用，命名空间是 <code>@autix</code>。</p>
+<h3>0.3 全局拓扑</h3>
+<pre><code>浏览器 (Next.js :3002)
+   │  fetch + Bearer JWT + ReadableStream(SSE)
+   ▼
+NestJS chat (:4001)
+   ├─ AuthModule ──────────── JWT 签发/校验（scrypt 存密码）
+   ├─ ConversationModule ──── 会话/消息/统一分析入口/交互流程
+   │     ├─ AdvancedAnalysisService（总装线）
+   │     ├─ OrchestratorService（多 Agent 编排）
+   │     └─ ConversationInteractionService（组件交互状态机）
+   ├─ DocumentModule ──────── 上传/解析/分块/向量化/检索
+   ├─ SseModule ───────────── 任务事件（文档处理进度）
+   ├─ AdvancedModule ──────── 记忆/文件工具/向量库/Deep Agent
+   ├─ LlmModule ───────────── 唯一的 ChatOpenAI 实例
+   └─ McpModule ───────────── 拉起子进程 → 把 MCP 工具桥接成 LangChain 工具
+   │
+   ├─ PostgreSQL + pgvector ── users / conversations / messages / documents / document_chunks / task_events
+   └─ MCP Server 子进程 ────── stdio JSON-RPC（4 个工具 + 2 个 resource + 1 个 prompt）
+</code></pre>
+<h3>0.4 两条主链路，先记住名字</h3>
+<table>
+<thead>
+<tr>
+<th>链路</th>
+<th>触发</th>
+<th>核心服务</th>
+<th>是否流式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>对话分析链路</strong></td>
+<td><code>POST /api/conversations/:id/chat/stream</code></td>
+<td><a href="../services/chat/src/llm/advanced-analysis.service.ts">advanced-analysis.service.ts</a></td>
+<td>是（step/token/reset/done）</td>
+</tr>
+<tr>
+<td><strong>文档摄取链路</strong></td>
+<td><code>POST /api/documents/upload</code> → <code>POST /api/documents/:id/process</code></td>
+<td><a href="../services/chat/src/document/chunk.service.ts">chunk.service.ts</a></td>
+<td>是（task 事件）</td>
+</tr>
+</tbody></table>
+<p>两条链路在「检索」处交汇：文档链路把内容变成 <code>document_chunks.embedding</code>，对话链路在分析前用 pgvector 查它。</p>
+<hr>
+<h2>1. 项目结构：按「变更原因」分层</h2>
+<p>看目录不要按字母看，要按「谁会因为什么原因改」看。</p>
+<h3>1.1 后端目录 → 职责</h3>
+<table>
+<thead>
+<tr>
+<th>目录/文件</th>
+<th>职责</th>
+<th>什么时候会改它</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><a href="../services/chat/src/main.ts">main.ts</a></td>
+<td>进程入口：加载 env、建 Nest 应用、CORS、监听 4001</td>
+<td>端口、跨域、全局中间件</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/app.module.ts">app.module.ts</a></td>
+<td>根模块：把所有能力模块挂到同一进程</td>
+<td>新增一个顶层能力</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/llm/llm.module.ts">llm/llm.module.ts</a></td>
+<td>基础能力：配置、模型、最基础的链</td>
+<td>换模型、换配置结构</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/llm/advanced.module.ts">llm/advanced.module.ts</a></td>
+<td>高级能力：记忆、文件、向量、Deep Agent、编排</td>
+<td>新增 Agent 能力</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/llm/graph">llm/graph/</a></td>
+<td>LangGraph 状态图：主图 + 两个子图 + 实验性多专家图</td>
+<td>改流程形状</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/llm/agents">llm/agents/</a></td>
+<td>五个子 Agent、编排服务、Deep Agent 执行器</td>
+<td>改 Agent 职责/提示词契约</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/llm/prompts">llm/prompts/</a></td>
+<td>提示词模板（业务契约）</td>
+<td>改文案/输出 JSON 结构</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/llm/tools">llm/tools/</a></td>
+<td>工具实现（分析工具是 Mock，业务工具会写磁盘）</td>
+<td>接真实系统</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/llm/ui-protocol">llm/ui-protocol/</a></td>
+<td>「模型生成界面」的协议：类型 + Zod + 状态机</td>
+<td>新增组件类型</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/conversation">conversation/</a></td>
+<td>会话 HTTP 边界 + 统一分析入口 + 交互编排</td>
+<td>改接口契约</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/document">document/</a></td>
+<td>上传、解析、分块、嵌入、检索</td>
+<td>改 RAG 策略</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/message">message/</a></td>
+<td>messages 表读写 + LangChain 历史适配</td>
+<td>改消息存储</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/sse">sse/</a></td>
+<td>任务事件持久化 + 实时推送 + 定时清理</td>
+<td>改通知机制</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/mcp">mcp/</a></td>
+<td>MCP 客户端与 LangChain 桥接</td>
+<td>接新的 MCP Server</td>
+</tr>
+<tr>
+<td><a href="../services/chat/src/prisma">prisma/</a></td>
+<td>数据库连接生命周期</td>
+<td>换数据库</td>
+</tr>
+<tr>
+<td><code>prisma/schema.prisma</code></td>
+<td>数据模型唯一事实来源</td>
+<td>改表结构</td>
+</tr>
+</tbody></table>
+<h3>1.2 模块依赖图（NestJS DI 视角）</h3>
+<pre><code>AppModule
+├─ ScheduleModule.forRoot()        // SseService 的 @Cron 需要它
+├─ LlmModule
+│    providers: LANGCHAIN_CONFIG, CHAT_MODEL, REQUIREMENT_CHAIN,
+│               LlmService, RequirementService, UIFlowService
+│    exports:   CHAT_MODEL, LANGCHAIN_CONFIG, LlmService,
+│               RequirementService, UIFlowService
+├─ AdvancedModule  imports: LlmModule, McpModule
+│    providers: SUB_AGENTS, RunnableMemoryService, FilesystemService,
+│               EmbeddingService, VectorStoreService,
+│               DeepAnalysisService, OrchestratorService
+│    exports:   同上（除 DeepAnalysisService）
+├─ PrismaModule (@Global)
+├─ AuthModule
+├─ ConversationModule  imports: Auth, Advanced, Document, Llm, Message
+│    providers: ConversationService, AdvancedAnalysisService,
+│               ConversationInteractionService
+├─ DocumentModule  imports: Auth, Advanced, Sse
+│    providers: DocumentService, ChunkService,
+│               DocumentEmbeddingService, SearchService
+└─ SseModule
+</code></pre>
+<h3>1.3 三个「为什么放在这里」的关键决策</h3>
+<p><strong>(1) 为什么 <code>AdvancedAnalysisService</code> 不在 <code>AdvancedModule</code> 里？</strong></p>
+<p>它要同时依赖以下两者。</p>
+<p>• <code>AdvancedModule.OrchestratorService</code></p>
+<p>• <code>DocumentModule.SearchService</code></p>
+<p>而 <code>DocumentModule</code> 为了复用嵌入模型已经 <code>import AdvancedModule</code>。
+如果 <code>AdvancedModule</code> 再反向 <code>import DocumentModule</code>，就是<strong>循环依赖</strong>。
+于是把「总装点」下移到 <code>ConversationModule</code>——它本来就站在业务入口，向下依赖两者天然合理。
+见 <a href="../services/chat/src/conversation/conversation.module.ts">conversation.module.ts</a> 顶部注释。</p>
+<p><strong>(2) 为什么所有模型都必须来自同一个 <code>CHAT_MODEL</code> 令牌？</strong></p>
+<p><code>CHAT_MODEL</code> 在 <a href="../services/chat/src/llm/llm.module.ts">llm.module.ts</a> 用 <code>useFactory</code> 构建一次，<code>AdvancedModule</code> 只是 <code>imports: [LlmModule]</code> 复用。
+如果两边各注册一次，会出现三个问题。</p>
+<p>• 会有两套配置、两份连接池；</p>
+<p>• <code>RunnableMemoryService</code> 会持有两个互不相干的 <code>MemorySaver</code>，同一段对话在不同入口读到不同历史；</p>
+<p>• 测试无法用一个假模型替换全部调用。</p>
+<p><strong>(3) 为什么 <code>PrismaService</code> 不用在每个模块 import？</strong></p>
+<p><code>PrismaModule</code> 标了 <code>@Global()</code>，全局只注册一次，连接生命周期挂在应用启动/关闭上。</p>
+<hr>
+<h2>2. 启动期：进程里到底发生了什么</h2>
+<h3>2.1 启动顺序（很容易被忽略的一章）</h3>
+<pre><code>bun run dev (services/chat)
+  │
+  ├─ 1. 静态 import 全部先于模块体执行
+  │      import &#39;reflect-metadata&#39;   // 装饰器元数据，Nest 的前提
+  │      import &#39;dotenv/config&#39;      // 把 .env 灌进 process.env
+  │      （源码里 dotenv 写在文件下方，但 ESM 会先执行所有 import，
+  │        所以它一定早于 bootstrap() 里的 loadLangChainConfig()）
+  ├─ 2. NestFactory.create(AppModule)
+  │      ├─ 实例化 LlmModule 的 CHAT_MODEL → 读 langchain.yaml + 校验 env
+  │      │    （缺 OPENAI_API_KEY / OPENAI_BASE_URL 会直接启动失败）
+  │      ├─ McpModule 的 MCP_TOOLS 异步工厂：spawn 子进程 → MCP 握手
+  │      │    → listTools → 桥接成 LangChain 工具（失败只告警，返回 []，不阻断启动）
+  │      └─ AdvancedModule 的 DeepAnalysisService 构造：编译一次 Deep Agent 图，进程内复用
+  ├─ 3. app.enableCors({ origin: CORS_ORIGIN ?? &#39;http://localhost:3002&#39; })
+  └─ 4. listen(PORT ?? 4001)
+</code></pre>
+<p><strong>踩坑提醒</strong>：<code>import &#39;dotenv/config&#39;</code> 写在其它 import 之后，语法上仍在 <code>bootstrap()</code> 执行前完成；但如果把它挪进某个函数里懒加载，<code>getApiKeys(process.env)</code> 就会读不到值。见 <a href="../services/chat/src/main.ts">main.ts</a>。</p>
+<h3>2.2 全项目的「单例清单」</h3>
+<table>
+<thead>
+<tr>
+<th>单例</th>
+<th>令牌/类</th>
+<th>创建位置</th>
+<th>为什么必须唯一</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>配置</td>
+<td><code>LANGCHAIN_CONFIG</code></td>
+<td><code>loadLangChainConfig()</code></td>
+<td>启动期强校验，避免运行期才炸</td>
+</tr>
+<tr>
+<td>模型</td>
+<td><code>CHAT_MODEL</code></td>
+<td><a href="../services/chat/src/llm/model.factory.ts">model.factory.ts</a></td>
+<td>所有节点共享配置</td>
+</tr>
+<tr>
+<td>五个子 Agent</td>
+<td><code>SUB_AGENTS</code></td>
+<td><a href="../services/chat/src/llm/agents/sub-agents.ts">sub-agents.ts</a></td>
+<td>共享模型，各自持有提示词</td>
+</tr>
+<tr>
+<td>嵌入模型</td>
+<td><code>EmbeddingService</code></td>
+<td><a href="../services/chat/src/llm/embedding/embedding.service.ts">llm/embedding/embedding.service.ts</a></td>
+<td>本地 ONNX 模型加载成本高</td>
+</tr>
+<tr>
+<td>会话 checkpoint</td>
+<td><code>MemorySaver</code>（字段）</td>
+<td><a href="../services/chat/src/llm/memory/runnable-memory.service.ts">runnable-memory.service.ts</a></td>
+<td>两个图共享同一份历史</td>
+</tr>
+<tr>
+<td>Deep Agent 图</td>
+<td><code>DeepAnalysisService.agent</code></td>
+<td>构造函数</td>
+<td>编译成本高</td>
+</tr>
+<tr>
+<td>MCP 工具清单</td>
+<td><code>MCP_TOOLS</code></td>
+<td>McpModule 异步工厂</td>
+<td>启动期握手一次</td>
+</tr>
+</tbody></table>
+<h3>2.3 配置：参数与密钥分离</h3>
+<p><a href="../services/chat/config/langchain.yaml">langchain.yaml</a> 放<strong>非敏感、可进 Git</strong> 的参数。</p>
+<pre><code class="language-yaml">llm:
+  model: deepseek-chat
+  temperature: 0.7
+  maxTokens: 2048
+retrieval:
+  enabled: false
+  topK: 4
+tools:
+  enabled: false
+features:
+  stream: true
+  batch: true
+  deepAnalysis: true # ← 决定 analysisStep 用 Deep Agent 还是内置 ReAct 子图
+</code></pre>
+<p><code>.env</code> 放密钥：<code>OPENAI_API_KEY</code>、<code>OPENAI_BASE_URL</code>（DeepSeek 兼容接口）。
+<a href="../services/chat/src/config/load-langchain-config.ts">load-langchain-config.ts</a> 的职责是把 YAML 当<strong>不可信输入</strong>，逐字段做类型/取值范围校验，缺一个就抛错。</p>
+<p><strong>注意一个当前实现细节</strong>：<code>retrieval.enabled=true</code> 时会强制要求 <code>EMBEDDING_API_KEY / VECTOR_DB_URL / VECTOR_DB_API_KEY</code>，而项目实际走的是<strong>本地嵌入 + pgvector</strong>，并不需要云端向量库。这组校验是早期设计的遗留，所以默认配置里 <code>retrieval.enabled: false</code>。读代码时不要把「配置项」误当成「运行时依赖」。</p>
+<hr>
+<h2>3. 数据层：五张表如何承载一次对话</h2>
+<p>见 <a href="../services/chat/prisma/schema.prisma">schema.prisma</a>。</p>
+<pre><code>users 1 ──&lt; conversations 1 ──&lt; messages
+  │                │
+  │                └── interactionState (JSONB, 可空)
+  │
+  ├──&lt; documents 1 ──&lt; document_chunks (embedding vector)
+  └──&lt; task_events (taskType + taskId)
+</code></pre>
+<h3>3.1 三张核心表</h3>
+<p><strong>Conversation</strong>：<code>id / userId / title / createdAt / updatedAt / interactionState</code></p>
+<p>• <code>userId</code> <strong>刻意不加外键</strong>：删用户不级联清空业务数据，未来接 SSO 也不改表。</p>
+<p>• <code>interactionState</code> 用可空 JSON 存「进行中的交互流程」，1 个会话至多 1 条，无需 join。</p>
+<p><strong>Message</strong>：<code>id / conversationId / role(USER|ASSISTANT) / content / metadata(JSON?) / createdAt</code></p>
+<p>• <code>metadata</code> 用来装 <strong>UI 组件</strong>（<code>{ components: UIResponse[] }</code>），所以刷新后组件能原样回放。</p>
+<p>• <code>conversationId</code> 有外键 + <code>ON DELETE CASCADE</code>：删会话自动清消息。</p>
+<p>• 只有两种角色：system prompt 是「每次请求即时拼的前缀」，不该被持久化。</p>
+<p><strong>DocumentChunk</strong>：<code>documentId / content / chunkIndex / embedding Unsupported(&quot;vector&quot;)</code></p>
+<p>• Prisma 不能原生表达 pgvector 类型，所以用 <code>Unsupported</code> + 原生 SQL <code>$queryRaw/$executeRaw</code>。</p>
+<p>• 维度不写死在 schema 里，方便换嵌入模型。</p>
+<h3>3.2 两个容易忽略的写入细节</h3>
+<p><strong>(1) 写消息时为什么要 <code>$transaction</code> 里顺手 touch 会话？</strong></p>
+<p><code>Conversation.updatedAt</code> 的 <code>@updatedAt</code> 只在<strong>会话行本身被更新</strong>时生效；插子表消息不会触发。
+所以在 <a href="../services/chat/src/message/message.service.ts">message.service.ts</a> 里把「插消息 + 更新会话时间」放进一个批量事务，
+否则侧栏「最近活跃」排序不会变。</p>
+<p><strong>(2) 清空交互状态为什么用 <code>Prisma.DbNull</code> 而不是 <code>null</code>？</strong></p>
+<p>JSONB 列里，数据库 NULL 和 JSON 的 <code>null</code> 语义不同。
+写成 JSON null 后，<code>interactionState == null</code> 的存在性判断仍可能误判为「有流程」。
+见 <a href="../services/chat/src/conversation/conversation.service.ts">conversation.service.ts</a>。</p>
+<hr>
+<h2>4. 主链路：一条消息的完整旅程</h2>
+<p>这是全文最重要的一章。建议对照代码走一遍。</p>
+<h3>4.0 全景时序</h3>
+<pre><code>用户输入「帮我分析 REQ-20240315-001：开发在线问卷系统」
+  │
+  ▼ 前端 handleSend（乐观渲染用户气泡）
+POST /api/conversations/:id/chat/stream   { input }
+  │
+  ├─ JwtAuthGuard.canActivate            → request.user = { userId }
+  ├─ ConversationService.findById         → 404 / 403 归属校验
+  ├─ input 非空校验
+  ├─ 写 SSE 响应头 + flushHeaders
+  ├─ request.on(&#39;close&#39;) → clientClosed = true（只停推送，不取消分析）
+  │
+  ▼ AdvancedAnalysisService.analyze(userId, conversationId, input, {stream,onStep})
+  │
+  ├─ 1) new DbChatMessageHistory(...).getMessages()      读历史 BaseMessage[]
+  ├─ 2) SearchService.similaritySearch(input, userId, 3) 检索本人文档
+  ├─ 3) buildAnalysisInput(history, input)               历史 + &quot;--- 本轮任务 ---&quot;
+  ├─ 4) OrchestratorService.orchestrate(...)
+  │       ├─ buildAnalysisInputWithContext(input, docs)  追加「参考文档（需求优先）」
+  │       ├─ createAnalysisGraph(...)                    每次请求编译图
+  │       └─ graph.invoke({ messages:[HumanMessage] })
+  │             classifier → extract → clarify → analysis → risk → summary
+  │             （每个节点完成 → onStep → SSE event: step）
+  │             （summary 的 actor/refine → onToken → SSE event: token）
+  │             （refine 前 → onReset → SSE event: reset）
+  ├─ 5) buildConclusion(result) → reply
+  ├─ 6) 写 messages：用户原文 + 助手 reply（有组件则写 metadata）
+  └─ 返回 AdvancedAnalysisResult
+  │
+  ├─ ConversationInteractionService.syncInteractionState
+  ├─ SSE event: done  (完整 result)
+  └─ response.end()
+  │
+  ▼ 前端：done 后重新 GET /messages 对齐数据库 → 清空 streamingText
+</code></pre>
+<h3>4.1 入口与鉴权（HTTP 边界只做三件事）</h3>
+<p>见 <a href="../services/chat/src/conversation/conversation.controller.ts">conversation.controller.ts</a>。</p>
+<p>• <strong>认证</strong>：类上 <code>@UseGuards(JwtAuthGuard)</code>，token 来源是 <code>Authorization: Bearer</code>，兜底允许 <code>?token=</code>（给原生 EventSource 用）。
+  开发期若 <code>NODE_ENV!=production &amp;&amp; AUTH_DEV_BYPASS=true</code> 且<strong>没带 token</strong>，会自动以 admin 身份放行。</p>
+<p>• <strong>授权</strong>：<code>findById(conversationId, userId)</code> 区分 404（不存在）与 403（不是你的）。</p>
+<p>• <strong>入参校验</strong>：<code>input</code> 去空格后不能为空。</p>
+<p>其余全部下沉到 service。这是「Controller 只做 HTTP，业务在 Service」的标准切法。</p>
+<h3>4.2 <code>analyze()</code> 的六步（总装线）</h3>
+<p>代码：<a href="../services/chat/src/llm/advanced-analysis.service.ts">advanced-analysis.service.ts</a>。</p>
+<table>
+<thead>
+<tr>
+<th>步骤</th>
+<th>动作</th>
+<th>关键设计</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>1</td>
+<td>读持久化历史</td>
+<td><code>DbChatMessageHistory</code> 不缓存，每次实时查库</td>
+</tr>
+<tr>
+<td>2</td>
+<td>语义检索</td>
+<td><code>topK=3</code>；<code>userId</code> 来自 JWT，SQL 层过滤</td>
+</tr>
+<tr>
+<td>3</td>
+<td>拼历史 + 本轮输入</td>
+<td>历史带「用户/助手」角色标记，本轮用分隔线突出</td>
+</tr>
+<tr>
+<td>4</td>
+<td>多 Agent 编排</td>
+<td>检索上下文作为独立参数传入，由编排层统一并入</td>
+</tr>
+<tr>
+<td>5</td>
+<td>落库</td>
+<td>用户侧存<strong>原始 input</strong>，不存拼好的 analysisInput</td>
+</tr>
+<tr>
+<td>6</td>
+<td>返回</td>
+<td>扁平结构：<code>report / reply / usedAgents / steps / retrievedDocuments / components</code></td>
+</tr>
+</tbody></table>
+<p>两个特别值得记住的取舍如下。</p>
+<p>• <strong>存原始输入，不存拼接后的上下文</strong>：存储层记录「对话事实」；拼接副本只服务本次请求，否则历史会一轮轮自我复制、越滚越大。</p>
+<p>• <strong>结论直接落库，不再调模型复述</strong>：报告已经在手上，再生成一次既费 token，又可能生成一份不一致的版本。</p>
+<h3>4.3 编排层：图是内部实现，契约才是对外接口</h3>
+<p><a href="../services/chat/src/llm/agents/orchestrator.service.ts">orchestrator.service.ts</a> 只做三件事。</p>
+<p>• 把检索上下文并入需求输入（并显式声明「需求优先于参考文档」）；</p>
+<p>• 根据 <code>features.deepAnalysis</code> 决定 <code>analysisStep</code> 用谁执行；</p>
+<p>• 把图的终态映射成稳定的 <code>OrchestratorResult</code>。</p>
+<p><strong>为什么不让调用方直接跑图？</strong> 因为图会变（加节点、换子图），但 <code>status / report / steps / usedAgents / intent / toolLoopCount</code> 这些字段是对外契约。薄薄一层服务把「形状」和「契约」隔开。</p>
+<p><strong>节点观测怎么上报？</strong> 用<strong>回调旁路</strong>而不是塞进 State。</p>
+<p>• State 只放业务字段；</p>
+<p>• 每个节点包一层 <code>wrapNode</code>，成功后回调 <code>{agent,status,durationMs}</code>；</p>
+<p>• Orchestrator 收到后先落本地 <code>steps</code>，再 <code>onStep()</code> 推 SSE。SSE 写失败也不影响结果完整性。</p>
+<h3>4.4 主图：一张带条件分叉的状态图</h3>
+<p>代码：<a href="../services/chat/src/llm/graph/requirement-analysis-graph.ts">requirement-analysis-graph.ts</a>。</p>
+<pre><code>                         ┌─(analyze)─ extractStep → clarifyStep → analysisStep
+START → classifier ──────┤                → riskStep → summaryStep → END
+                         ├─(query)──── queryHandler ────────────────→ END
+                         └─(chat)───── chatHandler ─────────────────→ END
+</code></pre>
+<p><strong>State 里有什么</strong></p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>谁写</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>messages</code></td>
+<td><code>BaseMessage[]</code></td>
+<td>入口</td>
+<td><code>MessagesAnnotation</code> 的<strong>追加</strong> reducer</td>
+</tr>
+<tr>
+<td><code>intent</code></td>
+<td><code>&#39;analyze&#39;|&#39;query&#39;|&#39;chat&#39;</code></td>
+<td>classifier</td>
+<td>覆盖型 + 默认 analyze</td>
+</tr>
+<tr>
+<td><code>extracted</code></td>
+<td>对象</td>
+<td>extractStep</td>
+<td>抽取结果</td>
+</tr>
+<tr>
+<td><code>clarified</code></td>
+<td>对象</td>
+<td>clarifyStep</td>
+<td>是否需澄清 + 问题</td>
+</tr>
+<tr>
+<td><code>analysisResult</code></td>
+<td>string</td>
+<td>analysisStep</td>
+<td>子图产出的 Markdown</td>
+</tr>
+<tr>
+<td><code>toolLoopCount</code></td>
+<td>number</td>
+<td>analysisStep</td>
+<td>工具轮次，与子图共享</td>
+</tr>
+<tr>
+<td><code>risk</code></td>
+<td>对象</td>
+<td>riskStep</td>
+<td>风险清单</td>
+</tr>
+<tr>
+<td><code>summary</code></td>
+<td>string</td>
+<td>summaryStep</td>
+<td>最终报告</td>
+</tr>
+<tr>
+<td><code>critique</code> / <code>reviseCount</code></td>
+<td>string / number</td>
+<td>summaryStep</td>
+<td>Critic-Refine 共享键</td>
+</tr>
+<tr>
+<td><code>queryResponse</code> / <code>chatResponse</code></td>
+<td>string</td>
+<td>直答节点</td>
+<td>兼容旧接口也写 <code>summary</code></td>
+</tr>
+<tr>
+<td><code>activeExperts</code> / 四个 <code>*Result</code></td>
+<td>—</td>
+<td>（预留）</td>
+<td>为多专家子图预留的共享键</td>
+</tr>
+</tbody></table>
+<p>两个 LangGraph v1.4 的实操坑，代码里都写死了。</p>
+<p>• <strong>节点名不能等于状态字段名</strong>。状态里有 <code>risk</code>/<code>summary</code>，所以节点叫 <code>riskStep</code>/<code>summaryStep</code>。</p>
+<p>• <strong><code>Annotation&lt;T&gt;({ default })</code> 单独用不生效</strong>，必须配 reducer；所以默认值字段都显式写了「后写覆盖」reducer + default。</p>
+<p><strong>classifier 的降级策略</strong></p>
+<p>• 首选：<code>model.withStructuredOutput(schema, { method: &#39;functionCalling&#39; })</code>；</p>
+<p>• 失败：<code>classifyByKeyword()</code> 关键词规则兜底，保证流程不断。</p>
+<p><strong>为什么必须显式 <code>method: &#39;functionCalling&#39;</code>？</strong> LangChain 默认按「模型名不以 <code>gpt-</code> 开头就认为支持 json_schema」的启发式判断，会对 DeepSeek 发出它不支持的 <code>response_format: { type: &#39;json_schema&#39; }</code>，直接 400。这是本项目最值钱的一条踩坑记录。</p>
+<p><strong>五个子 Agent 的契约</strong></p>
+<p>它们都在 <a href="../services/chat/src/llm/agents/sub-agents.ts">sub-agents.ts</a> 里用同构的 LCEL 链构建：<code>prompt | model | StringOutputParser</code>。</p>
+<table>
+<thead>
+<tr>
+<th>Agent</th>
+<th>输入</th>
+<th>输出</th>
+<th>职责边界</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>extract</td>
+<td><code>{input}</code></td>
+<td>JSON：goal/actors/actions/constraints/entities/scenarios</td>
+<td>只搬运信息，不做判断</td>
+</tr>
+<tr>
+<td>clarify</td>
+<td><code>{input, extracted}</code></td>
+<td>JSON：needsClarification/questions/reasons</td>
+<td>闸门：信息不足就中止</td>
+</tr>
+<tr>
+<td>risk</td>
+<td><code>{input, extracted}</code></td>
+<td>JSON：risks[]/overallLevel/focusAreas</td>
+<td>风险识别</td>
+</tr>
+<tr>
+<td>analysis（主链已改用子图/Deep Agent）</td>
+<td><code>messages</code></td>
+<td>Markdown 四小节</td>
+<td>功能分解/用户故事/验收/复杂度</td>
+</tr>
+<tr>
+<td>summary（主链已改用子图）</td>
+<td>四份中间产物</td>
+<td>Markdown 报告</td>
+<td>汇总，不引入新需求</td>
+</tr>
+</tbody></table>
+<p>提示词里 JSON 示例的 <code>{</code> <code>}</code> 必须写成 <code>{{</code> <code>}}</code>，否则 <code>ChatPromptTemplate</code> 会把它们当变量。见 <a href="../services/chat/src/llm/prompts/requirement.prompts.ts">requirement.prompts.ts</a>。</p>
+<p>为什么统一用 <code>StringOutputParser</code> 而不是全部 <code>withStructuredOutput</code>？
+这是刻意的教学对照：演示「提示词约束 JSON + 手工解析」这条不依赖 function calling 的通用路线，
+代价是解析责任在自己身上，所以 <code>parseJsonOutput</code> 会剥掉 json 代码围栏（三反引号）、校验顶层必须是对象，失败就抛错交给上层。</p>
+<h3>4.5 <code>analysisStep</code> 的三种实现（重点对比）</h3>
+<table>
+<thead>
+<tr>
+<th>实现</th>
+<th>入口</th>
+<th>特点</th>
+<th>当前是否默认</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>内置 ReAct 子图</td>
+<td><a href="../services/chat/src/llm/graph/analysis-subgraph.ts">analysis-subgraph.ts</a></td>
+<td><code>agent ↔ tools</code> 循环，最多 6 轮</td>
+<td>否（<code>deepAnalysis:false</code> 时）</td>
+</tr>
+<tr>
+<td>Deep Agent</td>
+<td><a href="../services/chat/src/llm/agents/deep-analysis.service.ts">deep-analysis.service.ts</a></td>
+<td>自主规划 + 可派生子 Agent + 虚拟文件</td>
+<td><strong>是</strong>（<code>deepAnalysis:true</code>）</td>
+</tr>
+<tr>
+<td>Supervisor 多专家</td>
+<td><a href="../services/chat/src/llm/graph/experts.ts">experts.ts</a></td>
+<td>supervisor 选专家 → 并行 fan-out → fan-in 聚合</td>
+<td>否（独立实验图，未接入主链）</td>
+</tr>
+</tbody></table>
+<p><strong>ReAct 子图的结构</strong></p>
+<pre><code>START → agent ──(有 tool_calls 且 &lt; MAX_TOOL_LOOPS)──→ tools ──┐
+          ↑                                                   │
+          └───────────────────────────────────────────────────┘
+          │
+          └──(无 tool_calls 或已达上限)──→ finalize → END
+</code></pre>
+<p>• <code>model.bindTools(tools)</code> 只把「有哪些工具」告诉模型，不执行；</p>
+<p>• <code>ToolNode</code> 读取最后一条 AIMessage 的 <code>tool_calls</code>，执行并回填 ToolMessage；</p>
+<p>• <code>toolLoopCount</code> 每进一次 tools +1，达到上限强制 <code>finalize</code>，防死循环；</p>
+<p>• <code>finalize</code> 从后往前找「最后一条有文本的 AI 消息」，跳过只有 tool_calls 的空消息。</p>
+<p><strong>Deep Agent 的能力</strong></p>
+<p>• <code>createDeepAgent({ model, tools, systemPrompt, subagents:[requirement-researcher] })</code>，构造期编译一次；</p>
+<p>• 子 Agent 上下文隔离，只回事实摘要，判断留给主 Agent；</p>
+<p>• 不传 <code>backend</code>，用图状态里的虚拟文件，分析环节无磁盘副作用；</p>
+<p>• 结果收敛成主图认识的 <code>{ analysisResult, toolLoopCount }</code>，主图完全不知道内部发生了什么。</p>
+<p><strong>为什么只替换 analysisStep，不替换整条链？</strong>
+extract/clarify/risk/summary 需要确定的结构化输出和硬闸门，固定图更稳；analysis 是「信息不够就查」的开放任务，适合自主 Agent。
+这样对外 <code>status/steps/report</code> 契约不变，风险被限制在一个节点里。</p>
+<p><strong>Supervisor 多专家（实验图）</strong></p>
+<p>• supervisor 用结构化输出决定 <code>activeExperts</code>；</p>
+<p>• <code>routeToExperts</code> 返回<strong>节点名数组</strong>，LangGraph 在同一 superstep 并行执行（fan-out）；</p>
+<p>• 四位专家都指向 aggregator，下一个 superstep 聚合一次（fan-in / barrier）；</p>
+<p>• 每位专家只写自己的 <code>outputField</code>，不把内部 messages 带出来，避免污染。</p>
+<h3>4.6 <code>summaryStep</code>：Critic-Refine 子图</h3>
+<p>代码：<a href="../services/chat/src/llm/graph/summary-subgraph.ts">summary-subgraph.ts</a>。</p>
+<pre><code>START → actor ──→ critic ──(通过 或 reviseCount&gt;=2)──→ END
+                    ↑                                   │
+                    └──────────(未通过)── refine ────────┘
+</code></pre>
+<p>• <strong>actor</strong>：按「报告必需章节」生成初版（摘要/功能分解/冲突分析/复杂度/排期），边生成边 <code>onToken</code>；</p>
+<p>• <strong>critic</strong>：<code>withStructuredOutput({pass, critique, issues})</code>，把「是否通过」变成布尔值；</p>
+<p>• <strong>refine</strong>：只改被指出的问题，<code>onReset()</code> 先让前端清空初版，再重新流式输出；</p>
+<p>• <strong>硬上限</strong>：<code>MAX_REVISIONS=2</code>，无条件优先判断，保证一定终止；</p>
+<p>• <strong>软约束</strong>：critic 提示词明确「不要过度严格」，防止无限挑刺。</p>
+<p>这一节要能讲清一句话：<strong>生成与评审共享同一套验收标准，但终止条件必须由代码兜底，不能交给模型自觉。</strong></p>
+<h3>4.7 落库与返回</h3>
+<pre><code class="language-ts">// 伪代码，对应 analyze() 第 5 步
+const reply = buildConclusion(result); // completed→报告 / need_clarification→问题清单 / failed→转人工文案
+const components =
+  result.status === &quot;need_clarification&quot;
+    ? uiFlow.startResponse().components
+    : [];
+
+await history.addUserMessage(input); // 存原话
+if (components.length &gt; 0) {
+  await messageService.addMessage(conversationId, ASSISTANT, reply, {
+    components,
+  });
+} else {
+  await history.addMessage(new AIMessage(reply));
+}
+</code></pre>
+<p>• 有组件时必须绕过 <code>DbChatMessageHistory</code>，直接走 <code>MessageService</code>，因为后者只存 <code>response_metadata</code>，装不下业务组件。</p>
+<p>• 编排失败<strong>不抛异常</strong>，而是返回 <code>status:&#39;failed&#39;, fallback:&#39;manual_review&#39;</code>：上游更关心「要不要转人工」，错误细节在 <code>steps[]</code> 里。</p>
+<h3>4.8 SSE：把过程推给前端</h3>
+<p>服务端 <a href="../services/chat/src/conversation/conversation.controller.ts">conversation.controller.ts</a> 固定五种命名事件。</p>
+<table>
+<thead>
+<tr>
+<th>event</th>
+<th>data</th>
+<th>前端动作</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>step</code></td>
+<td><code>{agent,status,durationMs,error?}</code></td>
+<td>更新「思考中」文案</td>
+</tr>
+<tr>
+<td><code>token</code></td>
+<td><code>{content}</code></td>
+<td>追加到 streamingText</td>
+</tr>
+<tr>
+<td><code>reset</code></td>
+<td><code>{}</code></td>
+<td>清空 streamingText（报告被打回重写）</td>
+</tr>
+<tr>
+<td><code>done</code></td>
+<td>完整 <code>AdvancedAnalysisResult</code></td>
+<td>重新拉历史、结束</td>
+</tr>
+<tr>
+<td><code>error</code></td>
+<td><code>{message}</code></td>
+<td>提示错误</td>
+</tr>
+</tbody></table>
+<p>帧格式固定为「event + 单行 data + 空行」。</p>
+<pre><code>event: token
+data: {&quot;content&quot;:&quot;需求&quot;}
+</code></pre>
+<p><code>JSON.stringify</code> 会把换行转义，所以 data 永远单行，前端可以安全地按 <code>\n\n</code> 切帧。</p>
+<p>写帧有三道防线（客户端已断开 / 响应已结束 / socket 已销毁），否则用户切页后继续 <code>write</code> 可能抛 EPIPE 把请求打挂。
+响应头里的 <code>no-transform</code> / <code>X-Accel-Buffering: no</code> 是为了阻止代理缓冲，否则「逐 token」会变成「一次性到达」。</p>
+<h3>4.9 前端如何消费</h3>
+<p><a href="../clients/chat-web/src/lib/api.ts">api.ts</a> 的 <code>chatStream</code>：</p>
+<p>• <code>fetch</code> POST（不用 <code>EventSource</code>：它只能 GET，还不能带 Authorization 头）；</p>
+<p>• <code>response.body.getReader()</code> + <code>TextDecoder</code>；</p>
+<p>• 缓冲区按 <code>\n\n</code> 切帧，<strong>最后半帧留到下一轮</strong>；</p>
+<p>• 按 <code>event:</code> / <code>data:</code> 解析，未知事件直接忽略（向后兼容）；</p>
+<p>• <code>done</code> 的 payload 作为 Promise 返回值；<code>error</code> 事件转成 <code>ApiError</code> 抛出；</p>
+<p>• 流结束后再 <code>decoder.decode()</code> 冲一次残留多字节字符。</p>
+<p><a href="../clients/chat-web/src/app/chat/page.tsx">chat/page.tsx</a> 三个工程细节：</p>
+<p>• <strong>乐观更新</strong>：先画用户气泡；失败则撤回并把内容还原到输入框；</p>
+<p>• <strong>流式文本单独存</strong>：<code>streamingText</code> 不塞进 <code>messages</code>，因为它是「尚未落库的临时内容」；<code>done</code> 后统一重拉历史，界面与数据库自然对齐；</p>
+<p>• <strong>防串台</strong>：<code>activeIdRef</code> 保存「当前真正选中的会话」，迟到的 token/step 一律丢弃。</p>
+<h3>4.10 ★ 数据形态变化表（最容易讲不清的地方）</h3>
+<p>同一条信息，在链路上换了 7 次形态：</p>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>形态</th>
+<th>载体</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>用户输入</td>
+<td>纯字符串</td>
+<td>React state <code>input</code></td>
+</tr>
+<tr>
+<td>HTTP</td>
+<td>JSON <code>{ input }</code></td>
+<td>fetch body</td>
+</tr>
+<tr>
+<td>鉴权后</td>
+<td><code>userId + conversationId + input</code></td>
+<td>Controller 参数</td>
+</tr>
+<tr>
+<td>历史</td>
+<td><code>BaseMessage[]</code>（HumanMessage/AIMessage）</td>
+<td><code>DbChatMessageHistory</code></td>
+</tr>
+<tr>
+<td>分析输入</td>
+<td>一段带角色标记和分隔线的<strong>字符串</strong></td>
+<td><code>buildAnalysisInput</code></td>
+</tr>
+<tr>
+<td>图状态</td>
+<td><code>RequirementAnalysisState</code> 对象</td>
+<td>LangGraph channel</td>
+</tr>
+<tr>
+<td>子 Agent</td>
+<td>渲染后的 <code>ChatPromptTemplate</code> → 消息数组 → AIMessage → 字符串</td>
+<td>LCEL 链</td>
+</tr>
+<tr>
+<td>落库</td>
+<td><code>messages</code> 行（role/content/metadata）</td>
+<td>Prisma</td>
+</tr>
+<tr>
+<td>推送</td>
+<td>SSE 帧（<code>event:</code> + <code>data:</code> JSON）</td>
+<td>Express Response</td>
+</tr>
+<tr>
+<td>前端</td>
+<td><code>Message[]</code> + <code>streamingText</code></td>
+<td>React state</td>
+</tr>
+</tbody></table>
+<p>理解这张表，就理解了「为什么要有 MessageService / DbChatMessageHistory / parseJsonOutput 这些转换层」——每一层都在把自己的数据结构翻译给下一层。</p>
+<hr>
+<h2>5. 分支链路 A：query / chat 为什么值得单独设计</h2>
+<p>很多 Agent 项目会把所有输入都丢进完整流水线，结果一句「你好」也要跑 5 次模型。
+这里用 classifier 先分流：</p>
+<p>• <code>query</code>：查已有需求的状态/报告 → 轻量直答；</p>
+<p>• <code>chat</code>：寒暄 → 轻量直答；</p>
+<p>• <code>analyze</code>：才走五步分析链。</p>
+<p>直答节点 <code>runHandler</code> 的行为：</p>
+<p>• 有 <code>onToken</code> → <code>model.stream()</code> 逐块拼接并推送；</p>
+<p>• 无 <code>onToken</code> → <code>model.invoke()</code> 一次性返回（测试/脚本友好）。</p>
+<p>同时写 <code>summary</code> 字段，是为了兼容「只读 summary」的旧调用方。
+<code>intent</code> 也被回传到 <code>OrchestratorResult</code>，因为它是判断「这轮到底进没进分析子图」的根因依据：
+<code>toolLoopCount === 0</code> 既可能是「进了子图但没调工具」，也可能是「根本没进」，必须结合 <code>intent</code> 看。</p>
+<p><strong>收益</strong>：省时、省 token、降低「寒暄被当成需求去抽取」的误判。
+<strong>代价</strong>：多了一次分类模型调用；所以分类失败时要有关键词降级，保证可用性。</p>
+<hr>
+<h2>6. 分支链路 B：澄清 → 组件 → 用户操作 → 再分析</h2>
+<p>这是「Agent 不只是聊天，还能生成界面」的完整闭环。</p>
+<h3>6.1 触发</h3>
+<p><code>analyze()</code> 返回 <code>need_clarification</code> 时：</p>
+<p>• <code>uiFlow.startResponse()</code> 生成「选择需求类型」的 selection 组件；</p>
+<p>• 组件随 assistant 消息写进 <code>messages.metadata</code>；</p>
+<p>• <code>ConversationInteractionService.syncInteractionState()</code> 把会话状态置为 <code>{ stage: &#39;idle&#39; }</code>（写进 <code>Conversation.interactionState</code>）。</p>
+<h3>6.2 状态机（确定性的部分绝不交给模型）</h3>
+<p><a href="../services/chat/src/llm/ui-protocol/ui-flow.service.ts">ui-flow.service.ts</a> 是<strong>无状态纯函数</strong>：</p>
+<pre><code>idle ──selection──&gt; collecting_details ──form──&gt; confirming ──confirmation(true)──&gt; completed
+  ↑                                                    │
+  │                                                    └──confirmation(false)──&gt; collecting_details
+  └──────────────── action_buttons: create_another ─────────────────────────────────┘
+</code></pre>
+<p>关键规则如下。</p>
+<p>• 每个阶段只接受固定类型的操作（<code>EXPECTED_ACTION_TYPE</code>），旧组件/乱序操作直接拒绝，防止跳步；</p>
+<p>• <code>text</code> 是例外：不改变阶段，只重渲染当前阶段组件，把用户引导回正轨；</p>
+<p>• 单选取 <code>values[0]</code>，保证状态唯一；</p>
+<p>• 进度条与状态机共用 <code>REQUIREMENT_STEPS</code> 常量，不会两处不一致。</p>
+<p>为什么不用模型来推进？流程跳转规则是固定的，交给模型只会引入「该确认时又给表单」的不稳定行为。</p>
+<h3>6.3 <code>/action</code> 的处理顺序</h3>
+<p><a href="../services/chat/src/conversation/conversation-interaction.service.ts">conversation-interaction.service.ts</a>：</p>
+<p>• 从数据库读 <code>interactionState</code>；没有流程 → 400（不把孤立点击当作 idle 重开）；</p>
+<p>• <code>uiActionSchema.safeParse</code> 校验不可信输入；</p>
+<p>• <code>uiFlow.advance()</code> 推进；非法推进翻译成 400；</p>
+<p>• 先写一条 USER 消息（把操作翻译成中文，如「已选择：feature」），再写 ASSISTANT 消息（文本 + 新组件）；</p>
+<p>• 若「确认提交且 stage=completed」→ <code>advancedAnalysis.analyze(收集到的信息)</code> 出报告，并再次同步状态；</p>
+<p>• 返回<strong>该会话完整消息列表</strong>，前端直接整体替换。</p>
+<p>为什么返回整段历史？因为一次操作可能触发多 Agent 追加报告，整体替换最不容易出现状态错位。</p>
+<h3>6.4 为什么状态放数据库</h3>
+<p>• 刷新页面、重启服务、多实例部署都能接着走；</p>
+<p>• 前端只允许「最后一条 assistant 消息」里的组件可交互（更早的组件已翻篇），这与服务端的「当前阶段」校验形成双保险。</p>
+<hr>
+<h2>7. 分支链路 C：文档上传与 RAG</h2>
+<h3>7.1 摄取链路（异步，不阻塞 HTTP）</h3>
+<pre><code>POST /api/documents/upload (multipart, 字段名 file)
+  ├─ multer memoryStorage：先读进内存
+  ├─ limits.fileSize = 10MB
+  ├─ fileFilter：MIME 白名单（text/pdf/docx；doc 放行但解析不支持）
+  ▼
+DocumentService.upload
+  ├─ sanitizeFilename 防路径穿越
+  ├─ 落盘 uploads/{userId}/{timestamp}-{name}
+  └─ documents 行 status=pending
+  ▼
+POST /api/documents/:id/process  → 202 Accepted
+  ├─ 先置 status=processing
+  └─ void chunkService.processDocument(...)   // fire-and-forget
+        ├─ 解析：parser.factory 按 MIME 选 text/pdf/docx
+        ├─ 分块：RecursiveCharacterTextSplitter(500, overlap 50)，过滤空白
+        ├─ 向量化：批量 embed（384 维，mean pooling + L2 归一化）
+        ├─ 落库事务：删旧分片 → 逐条 INSERT ::vector → 更新 status=done/chunkCount
+        └─ task_events: processing / done / error + SSE 推送
+</code></pre>
+<p>几个设计点。</p>
+<p>• <code>processDocument</code> <strong>对外永不抛错</strong>，所有异常转成 <code>status=error</code> 并发事件，否则前端永远停在 processing；</p>
+<p>• 落库用事务，保证「删旧/写新/改状态」要么全成要么全滚；重复处理是幂等的（先删旧分片）；</p>
+<p>• <code>documents.status</code> 的 <code>processing</code> 由调用方先置，<code>ChunkService</code> 负责收尾，这样 202 能立刻返回。</p>
+<h3>7.2 任务事件：库是正文，推送是快递</h3>
+<p>见 <a href="../services/chat/src/sse/sse.service.ts">sse.service.ts</a>。</p>
+<p>• <strong>先写 <code>task_events</code>，再推 SSE</strong>：写库失败就不推送，避免「历史里查不到的幽灵通知」；</p>
+<p>• 连接模型 <code>Map&lt;userId, Set&lt;Response&gt;&gt;</code>：同一用户多 Tab 各自一条连接；</p>
+<p>• 单个连接推送失败只移除那一条，不影响其它 Tab；</p>
+<p>• 定时任务兜底：每 10 分钟回收僵尸连接，每天 3 点清理 30 天前事件。</p>
+<p><strong>注意区分两条 SSE</strong>：<code>/api/sse/tasks</code> 是<strong>任务通知</strong>（文档处理进度），<code>/api/conversations/:id/chat/stream</code> 是<strong>对话流</strong>（step/token/reset/done）。两者都用 SSE，但业务与生命周期完全不同。</p>
+<h3>7.3 检索如何回流到分析链路</h3>
+<p><code>SearchService.similaritySearch(query, userId, topK)</code>：</p>
+<p>• query → 同一个嵌入模型 → 384 维向量；</p>
+<p>• 原生 SQL 查询（核心是 pgvector 的 <code>&lt;=&gt;</code> 运算符）。</p>
+<pre><code class="language-sql">SELECT dc.&quot;content&quot;,
+       1 - (dc.&quot;embedding&quot; &lt;=&gt; $1::vector) AS score
+FROM &quot;document_chunks&quot; dc
+JOIN &quot;documents&quot; d ON d.&quot;id&quot; = dc.&quot;documentId&quot;
+WHERE d.&quot;userId&quot; = $2
+ORDER BY dc.&quot;embedding&quot; &lt;=&gt; $1::vector
+LIMIT $3
+</code></pre>
+<p>• <code>&lt;=&gt;</code> 是余弦距离（越小越相似），<code>1 - 距离</code> 换成相似度分数（越大越相似），与内存版语义一致；</p>
+<p>• <code>topK</code> 来自请求体，属于不可信输入：夹到 <code>1..50</code>，防止资源放大。</p>
+<p>检索结果不会直接混进用户原话，而是单独拼成下面这种格式。</p>
+<pre><code>【文档片段 1（相似度 0.8231）】
+...
+</code></pre>
+<p>再在编排层以「参考文档（仅供补充参考；如与需求描述冲突，以需求描述为准）」的段落追加。
+<strong>为什么要显式声明优先级？</strong> 检索片段只是「可能相关」，直接混在一起时，模型可能在冲突时采信文档而偏离用户诉求。</p>
+<h3>7.4 两套向量方案要分清</h3>
+<table>
+<thead>
+<tr>
+<th>方案</th>
+<th>位置</th>
+<th>用途</th>
+<th>持久化</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>MemoryVectorStore</code></td>
+<td><a href="../services/chat/src/llm/embedding/vector-store.service.ts">vector-store.service.ts</a></td>
+<td>第四章教学演示 / <code>/api/embedding/*</code></td>
+<td>进程内存，重启丢</td>
+</tr>
+<tr>
+<td>pgvector</td>
+<td><a href="../services/chat/src/document/search.service.ts">search.service.ts</a></td>
+<td>真实业务检索</td>
+<td>PostgreSQL，按用户隔离</td>
+</tr>
+</tbody></table>
+<p>线上链路用后者；前者只用于理解「向量化 → 入库 → 检索」三步。</p>
+<hr>
+<h2>8. 知识重点：12 个必须能讲清的概念</h2>
+<p>每节给「一句话 / 项目位置 / 为什么 / 误区」。</p>
+<h3>8.1 Runnable 与 LCEL</h3>
+<p>• <strong>一句话</strong>：LangChain 里一切可调用的东西都是 <code>Runnable</code>，<code>pipe()</code> 把它们串成 <code>RunnableSequence</code>。</p>
+<p>• <strong>位置</strong>：<a href="../services/chat/src/llm/agents/sub-agents.ts">sub-agents.ts</a> 的 <code>prompt.pipe(model).pipe(new StringOutputParser())</code>。</p>
+<p>• <strong>数据流</strong>：输入变量对象 → 模板渲染成消息数组 → 模型返回 AIMessage → 解析器转字符串。</p>
+<p>• <strong>误区</strong>：<code>pipe</code> 不是「函数嵌套调用」的语法糖，它保留了 <code>invoke / stream / batch</code> 三种执行模式和回调/追踪能力。</p>
+<h3>8.2 Message 协议与 reducer</h3>
+<p>• <strong>一句话</strong>：<code>messages</code> 不是普通数组，而是带 reducer 的 channel；节点只返回<strong>新增</strong>消息，框架负责追加。</p>
+<p>• <strong>位置</strong>：<code>MessagesAnnotation.spec</code>、<code>return { messages: [response] }</code>。</p>
+<p>• <strong>误区</strong>：节点返回完整历史会导致每轮翻倍，几轮后爆上下文。</p>
+<p>• <strong>覆盖型字段</strong>（intent / critique / reviseCount / toolLoopCount）要显式写 <code>reducer: (_prev, next) =&gt; next</code>。</p>
+<h3>8.3 <code>withStructuredOutput</code> 与 DeepSeek</h3>
+<p>• <strong>一句话</strong>：把 Zod schema 变成模型可理解的「函数签名 / JSON 模式」，回包再按同一 schema 校验。</p>
+<p>• <strong>位置</strong>：classifier、critic。</p>
+<p>• <strong>关键坑</strong>：必须 <code>{ method: &#39;functionCalling&#39; }</code>，否则 LangChain 会对 DeepSeek 误发 <code>json_schema</code> 导致 400。</p>
+<p>• <strong>对照</strong>：五个子 Agent 故意用「提示词约束 JSON + 手工解析」，演示不依赖 function calling 的路线。</p>
+<h3>8.4 <code>bindTools</code> / <code>ToolNode</code> / ReAct 的区别</h3>
+<p>• <strong>bindTools</strong>：只告诉模型「有哪些工具」，返回一个新的 Runnable，<strong>不执行</strong>。</p>
+<p>• <strong>ToolNode</strong>：官方预置节点，读最后一条 AIMessage 的 <code>tool_calls</code>，执行并产出 ToolMessage。</p>
+<p>• <strong>ReAct</strong>：<code>agent → tools → agent</code> 的循环，直到模型不再要求调用工具。</p>
+<p>• <strong>位置</strong>：<a href="../services/chat/src/llm/tools/analysis.tools.ts">analysis.tools.ts</a> + <a href="../services/chat/src/llm/graph/analysis-subgraph.ts">analysis-subgraph.ts</a>。</p>
+<p>• <strong>工具描述就是协议</strong>：<code>description</code> 写「什么时候该调用」，模型完全靠它决策；MCP 工具名陌生时，还要在 system prompt 里补一句人话说明。</p>
+<h3>8.5 LangGraph 的 State / 节点 / 边</h3>
+<p>• <strong>State</strong>：<code>Annotation.Root({...})</code> 定义字段与 reducer，等价于图的「全局变量」。</p>
+<p>• <strong>节点</strong>：<code>async (state) =&gt; Partial&lt;State&gt;</code>，只返回要更新的字段。</p>
+<p>• <strong>边</strong>：<code>addEdge</code> 固定跳转；<code>addConditionalEdges</code> 读 state 返回下一个节点名。</p>
+<p>• <strong>约束</strong>：节点名不能等于状态字段名（v1.4）；<code>START</code>/<code>END</code> 用常量。</p>
+<p>• <strong>循环安全</strong>：所有循环都必须有硬上限（<code>MAX_TOOL_LOOPS=6</code>、<code>MAX_REVISIONS=2</code>）。</p>
+<h3>8.6 子图与状态共享</h3>
+<p>• <strong>一句话</strong>：只有「主图与子图都定义」的键才会传递；子图内部 messages 不应带出。</p>
+<p>• <strong>位置</strong>：analysis 子图共享 <code>messages / toolLoopCount / analysisResult</code>；summary 子图共享 7 个键。</p>
+<p>• <strong>为什么「在节点内手动 invoke 子图」</strong>：只把收敛后的产物合并回主图，避免子图内部消息重复追加、污染主图。</p>
+<p>• <strong>另一条路</strong>：把子图直接 <code>addNode</code> 挂上去，框架会按共享键自动传递（experts.ts 的注释里讨论过）。</p>
+<h3>8.7 Critic-Refine（Actor-Critic）</h3>
+<p>• <strong>一句话</strong>：生成 → 评审 → 不通过则修订 → 复审。</p>
+<p>• <strong>为什么需要</strong>：一次生成很难同时满足「章节完整 / 排期含依赖 / 冲突有方案 / 前后一致」。</p>
+<p>• <strong>两个保险</strong>：硬上限（<code>reviseCount &gt;= 2</code> 强制结束）+ 软约束（critic 提示词「不要过度严格」）。</p>
+<p>• <strong>副作用</strong>：修订会整篇重写，所以必须 <code>onReset</code> 让前端清空初版。</p>
+<h3>8.8 Supervisor 多专家与 fan-out / fan-in</h3>
+<p>• <strong>一句话</strong>：主管先选专家，再并行派发，最后聚合。</p>
+<p>• <strong>关键机制</strong>：条件边返回<strong>节点名数组</strong> → 同一 superstep 并行；多个专家指向同一聚合节点 → 下一 superstep 只执行一次（barrier）。</p>
+<p>• <strong>要点</strong>：未选中的专家不执行、不耗 token；每个专家只写自己的输出字段。</p>
+<p>• <strong>现状</strong>：<code>experts.ts</code> 是独立实验图，未接入主链路；主链路用 ReAct / Deep Agent。</p>
+<h3>8.9 上下文工程的三层</h3>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>做什么</th>
+<th>项目位置</th>
+<th>是否接入主链</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>持久化</td>
+<td>存全部对话事实</td>
+<td><code>DbChatMessageHistory</code> + messages 表</td>
+<td>是</td>
+</tr>
+<tr>
+<td>裁剪</td>
+<td>按条数滑窗，保留 system，清理孤儿 tool 消息</td>
+<td><a href="../services/chat/src/llm/context/message-trimmer.ts">message-trimmer.ts</a></td>
+<td>否（单测覆盖）</td>
+</tr>
+<tr>
+<td>压缩</td>
+<td>早期消息总结成 <code>[对话摘要]</code></td>
+<td><a href="../services/chat/src/llm/context/conversation-compressor.ts">conversation-compressor.ts</a></td>
+<td>否（单测覆盖）</td>
+</tr>
+</tbody></table>
+<p>• <strong>裁剪 vs 压缩</strong>：裁剪零成本但直接遗忘；压缩有模型成本但保住语义。文档要求「先裁剪、再压缩」。</p>
+<p>• <strong>孤儿 tool 消息</strong>：OpenAI/Anthropic 协议要求 ToolMessage 的 <code>tool_call_id</code> 必须能对上 AIMessage 的 <code>tool_calls</code>，滑动窗口切一半会 400。清理策略是「全有或全无」。</p>
+<p>• <strong>另一个实现</strong>：<code>RunnableMemoryService</code> 用 <code>trimMessages(maxTokens=2000, strategy:&#39;last&#39;, startOn:&#39;human&#39;)</code> + 本地 token 估算（不传模型，避免 DeepSeek 模型名不在 tiktoken 表里刷警告）。</p>
+<p>• <strong>现状提醒</strong>：主分析链路目前是「读全量历史直接拼」，没有接裁剪/压缩。真实长对话会膨胀，这是一个明确的演进点（接 <code>trimMessagesForContext</code> 即可，接口已经就绪）。</p>
+<h3>8.10 RAG 的四个关键数字/选择</h3>
+<p>• <strong>chunkSize=500 / overlap=50</strong>：太小信息不足，太大语义被稀释；重叠防止关键句被切在边界。</p>
+<p>• <strong>384 维</strong>：<code>Xenova/paraphrase-multilingual-MiniLM-L12-v2</code>，mean pooling + L2 归一化；归一化后余弦相似度等价于点积。</p>
+<p>• <strong>topK=3（对话检索）/ 5（<code>SearchService</code> 未传时的默认值）/ 上限 50</strong>：越多 token 越贵，还会引入噪声。</p>
+<p>• <strong>用户隔离下沉到 SQL</strong>：<code>JOIN documents WHERE userId = $2</code>，而不是应用层过滤，避免某个入口漏判。</p>
+<h3>8.11 流式输出的三层</h3>
+<p>• <strong>模型层</strong>：<code>model.stream()</code> 产出 chunk；</p>
+<p>• <strong>编排层</strong>：回调旁路 <code>AnalysisStreamSink { onToken, onReset }</code>，不放进 State；</p>
+<p>• <strong>传输层</strong>：SSE 命名事件 + 三道防线 + 防代理缓冲；前端用 fetch 流而非 EventSource。</p>
+<p><strong>只流最终回答</strong>：query/chat 直答、summary 的 actor/refine。
+extract/clarify/analysis/risk 的中间产物不流，避免多路 token 混杂。</p>
+<h3>8.12 工程边界：DI、鉴权、事务、幂等</h3>
+<p>• <strong>DI</strong>：单例用令牌（Symbol）避免字符串冲突；跨模块复用靠 <code>exports/imports</code>，不重复 <code>new</code>。</p>
+<p>• <strong>鉴权</strong>：认证（Guard，你是谁）+ 授权（Service，这资源是不是你的）分离；<code>userId</code> 永远来自 JWT，不接受客户端传参。</p>
+<p>• <strong>事务</strong>：消息写入 + 会话时间、删旧分片 + 写新分片 + 改状态。</p>
+<p>• <strong>幂等</strong>：文档重复处理先删旧分片；清空状态用 <code>DbNull</code>。</p>
+<hr>
+<h2>9. 设计取舍清单（面试/评审可直接讲）</h2>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>项目选择</th>
+<th>代价</th>
+<th>替代方案</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>流程由谁决定</td>
+<td>固定编排（代码写死）</td>
+<td>灵活性差，不能按需求类型跳步</td>
+<td>模型动态路由 / Deep Agent</td>
+</tr>
+<tr>
+<td>对话历史存哪</td>
+<td>PostgreSQL</td>
+<td>每次查库；需要自己做上下文预算</td>
+<td>内存 MemorySaver / Redis</td>
+</tr>
+<tr>
+<td>需求分析怎么跑</td>
+<td>LangGraph 状态图</td>
+<td>学习成本；节点命名受限</td>
+<td>手写 if/else 编排</td>
+</tr>
+<tr>
+<td>分析环节用谁</td>
+<td>Deep Agent（可切回 ReAct）</td>
+<td>行为更难预测、token 更多</td>
+<td>纯 ReAct / Supervisor 多专家</td>
+</tr>
+<tr>
+<td>报告质量怎么保</td>
+<td>Critic-Refine</td>
+<td>多一次模型调用；可能反复修订</td>
+<td>只靠提示词 / 人工评审</td>
+</tr>
+<tr>
+<td>长对话怎么办</td>
+<td>当前全量拼（有裁剪/压缩工具未接）</td>
+<td>上下文膨胀</td>
+<td>trim + summarize</td>
+</tr>
+<tr>
+<td>结构化输出</td>
+<td>classifier/critic 用 function calling；子 Agent 用 JSON 提示词</td>
+<td>两条路线并存，维护成本</td>
+<td>全用 structured output</td>
+</tr>
+<tr>
+<td>检索放哪</td>
+<td>pgvector + 用户隔离 SQL</td>
+<td>依赖扩展；需要迁移</td>
+<td>内存向量库 / 外部向量数据库</td>
+</tr>
+<tr>
+<td>组件怎么下发</td>
+<td>自定义 UI 协议（type 判别联合）</td>
+<td>前后端各维护一份镜像类型</td>
+<td>纯 Markdown / 服务端渲染</td>
+</tr>
+<tr>
+<td>交互流程谁推进</td>
+<td>确定性状态机</td>
+<td>灵活性低</td>
+<td>模型生成下一步</td>
+</tr>
+</tbody></table>
+<hr>
+<h2>10. 复盘检验：12 个问题 + 3 个实验</h2>
+<h3>10.1 自测题（先答，再看参考答案）</h3>
+<p>• <strong>1.</strong> 一条消息从浏览器到模型，一共经历了哪些「数据形态」？</p>
+<p>• <strong>2.</strong> 为什么 <code>Conversation.userId</code> 不加外键，而 <code>Message.conversationId</code> 加？</p>
+<p>• <strong>3.</strong> <code>classifier</code> 失败时会发生什么？为什么要有这个降级？</p>
+<p>• <strong>4.</strong> <code>analysisStep</code> 当前默认走哪条实现？怎么切回另一条？</p>
+<p>• <strong>5.</strong> 为什么 <code>summary</code> 子图的 <code>refine</code> 要先调用 <code>onReset</code>？</p>
+<p>• <strong>6.</strong> <code>toolLoopCount</code> 为什么不能单独用来判断「有没有进分析子图」？</p>
+<p>• <strong>7.</strong> <code>DbChatMessageHistory</code> 和 <code>RunnableMemoryService</code> 有什么区别？</p>
+<p>• <strong>8.</strong> 文档处理后端返回 202，前端怎么知道什么时候完成？</p>
+<p>• <strong>9.</strong> 为什么检索的用户隔离要写在 SQL 里，而不是查出来再过滤？</p>
+<p>• <strong>10.</strong> 为什么 <code>interactionState</code> 清空要用 <code>Prisma.DbNull</code>？</p>
+<p>• <strong>11.</strong> SSE 为什么不用 <code>EventSource</code>？服务端做了哪三道防线？</p>
+<p>• <strong>12.</strong> <code>AdvancedAnalysisService</code> 为什么注册在 <code>ConversationModule</code>？</p>
+<h3>参考答案</h3>
+<p>• <strong>1.</strong> 字符串 → JSON → <code>BaseMessage[]</code> → 拼接字符串 → 图 State → 子 Agent 消息数组 → AIMessage/字符串 → DB 行 → SSE JSON → React state。</p>
+<p>• <strong>2.</strong> 会话只是「按用户隔离」，不依赖用户生命周期，便于接 SSO、避免删用户级联清业务数据；消息是会话的从属实体，需要级联清理。</p>
+<p>• <strong>3.</strong> 退化为关键词分类（查询语义 &gt; 分析语义 &gt; 闲聊 &gt; 需求编号 &gt; 默认 analyze），保证模型不可用/解析失败时流程不中断。</p>
+<p>• <strong>4.</strong> 默认 Deep Agent（<code>features.deepAnalysis: true</code>）；改成 <code>false</code> 回到内置 ReAct 子图。</p>
+<p>• <strong>5.</strong> 修订会整篇重写，不清空会让「初版 + 修订版」首尾相接，看起来像两份互相矛盾的报告。</p>
+<p>• <strong>6.</strong> <code>0</code> 既可能是「进了子图但没调工具」，也可能是「query/chat 根本没进子图」；要结合 <code>intent === &#39;analyze&#39;</code> 判断。</p>
+<p>• <strong>7.</strong> 前者是「messages 表的 LangChain 视图」，只存消息、每次实时查库；后者是「LangGraph 图状态 + MemorySaver checkpoint」，按 <code>thread_id</code> 存整段状态，进程重启即丢。</p>
+<p>• <strong>8.</strong> <code>GET /api/sse/tasks</code> 订阅 <code>task</code> 事件，或 <code>GET /api/tasks/history</code> 查历史；文档本身也可轮询 <code>GET /api/documents/:id</code> 的 status。</p>
+<p>• <strong>9.</strong> 下沉到数据库能保证所有入口行为一致，避免某个入口忘了过滤造成越权；同时减少应用层数据传输。</p>
+<p>• <strong>10.</strong> JSONB 里数据库 NULL 与 JSON null 语义不同，后者会让存在性判断误判为「有流程」。</p>
+<p>• <strong>11.</strong> EventSource 只能 GET、不能带 Authorization 头；三道防线是「客户端已断开 / 响应已结束 / socket 已销毁」。</p>
+<p>• <strong>12.</strong> 它同时依赖 AdvancedModule 与 DocumentModule，而 DocumentModule 已 import AdvancedModule，放回 AdvancedModule 会形成循环依赖；放会话侧既避免环，也符合「会话是业务入口」。</p>
+<h3>10.2 三个动手实验（比读十遍更有效）</h3>
+<p><strong>实验 1：切换分析实现，观察差异</strong></p>
+<p>把 <a href="../services/chat/config/langchain.yaml">langchain.yaml</a> 的 <code>features.deepAnalysis</code> 改成 <code>false</code>，重启后发同一条需求。
+对比：<code>steps</code> 里 analysis 的耗时、日志里 <code>[analysis-subgraph] 进入节点</code> 的路径、最终报告结构。</p>
+<p><strong>实验 2：给主图加一个节点</strong></p>
+<p>在 <code>extractStep</code> 与 <code>clarifyStep</code> 之间插入一个 <code>normalizeStep</code>：把 <code>extracted.constraints</code> 去重并排序。
+要求：不改 State 字段、不改对外契约，只在 <code>usedAgents</code> 里多一个 <code>normalize</code>。
+提示：需要同步扩展 <code>AnalysisNodeName</code>、<code>STEP_LABELS</code>（前端）。</p>
+<p><strong>实验 3：临时接上上下文裁剪</strong></p>
+<p>在 <code>AdvancedAnalysisService.analyze</code> 读历史后加一行：</p>
+<pre><code class="language-ts">const historyMessages = trimMessagesForContext(await history.getMessages(), {
+  maxMessages: 20,
+});
+</code></pre>
+<p>构造一段超过 20 条的对话，观察「早期信息是否丢失」以及 token 成本变化，再决定生产上是否需要配合压缩。</p>
+<hr>
+<h2>11. 常见坑速查（按出现频率排序）</h2>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>根因</th>
+<th>处理</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>DeepSeek 返回 400，提示 <code>response_format</code></td>
+<td><code>withStructuredOutput</code> 默认走 json_schema</td>
+<td>显式 <code>{ method: &#39;functionCalling&#39; }</code></td>
+</tr>
+<tr>
+<td>启动即报缺 <code>OPENAI_API_KEY</code></td>
+<td><code>dotenv</code> 未在 Nest 启动前加载</td>
+<td><code>main.ts</code> 顶部 <code>import &#39;dotenv/config&#39;</code></td>
+</tr>
+<tr>
+<td>前端一直等、页面空白</td>
+<td>3002 启动脚本 <code>wait-on tcp:4001</code>，后端没起</td>
+<td>先起 <code>/api/chat</code>，或跳过等待</td>
+</tr>
+<tr>
+<td>图编译报「节点名与状态字段冲突」</td>
+<td>LangGraph v1.4 限制</td>
+<td>节点加 <code>Step</code> 后缀</td>
+</tr>
+<tr>
+<td><code>Annotation({ default })</code> 不生效</td>
+<td>没配 reducer</td>
+<td>显式写「后写覆盖」reducer</td>
+</tr>
+<tr>
+<td>历史越聊越长、token 爆</td>
+<td><code>messages</code> 追加 reducer + 全量拼历史</td>
+<td>接裁剪/压缩；控制返回的新增消息</td>
+</tr>
+<tr>
+<td>模型报 tool 消息不合法</td>
+<td>滑动窗口切断了 <code>tool_call_id</code> 配对</td>
+<td>用「全有或全无」清理孤儿 tool 消息</td>
+</tr>
+<tr>
+<td>SSE 不是逐字到达</td>
+<td>代理缓冲</td>
+<td><code>Cache-Control: no-transform</code> + <code>X-Accel-Buffering: no</code></td>
+</tr>
+<tr>
+<td>用户切页后服务端报 EPIPE</td>
+<td>继续往已关闭 socket 写</td>
+<td>三道防线 + <code>request.on(&#39;close&#39;)</code></td>
+</tr>
+<tr>
+<td>会话列表排序不更新</td>
+<td>插消息不触发 <code>@updatedAt</code></td>
+<td>事务里显式 touch 会话行</td>
+</tr>
+<tr>
+<td>删除会话后残留消息</td>
+<td>没配级联</td>
+<td><code>onDelete: Cascade</code></td>
+</tr>
+<tr>
+<td>文档一直 processing</td>
+<td>后台任务抛错未回写</td>
+<td><code>processDocument</code> 内部 catch 并置 error</td>
+</tr>
+<tr>
+<td>中文乱码入库</td>
+<td>客户端非 UTF-8</td>
+<td>入口检测 <code>U+FFFD</code> 直接 400</td>
+</tr>
+<tr>
+<td>MCP 工具模型从不调用</td>
+<td>工具名陌生、描述太长</td>
+<td>system prompt 补一句用途摘要</td>
+</tr>
+<tr>
+<td>MCP 连接失败导致服务起不来</td>
+<td>把可选能力当成了地基</td>
+<td>失败只告警，返回空工具数组</td>
+</tr>
+</tbody></table>
+<hr>
+<h2>12. 一页速记</h2>
+<pre><code>业务：需求分析 Agent 工作台
+前端：Next.js 16（会话/流式/组件渲染）
+后端：NestJS + LangChain + LangGraph + Prisma + pgvector
+外部：MCP Server 子进程（stdio JSON-RPC）
+
+一条消息：
+  鉴权 → 归属校验 → 读历史 → 检索(topK=3) → 拼输入
+  → 状态图：classifier →(analyze) extract→clarify→analysis→risk→summary
+                              →(query)  queryHandler
+                              →(chat)   chatHandler
+  → 落库(用户原话 + 报告/组件) → SSE(step/token/reset/done) → 前端重拉历史
+
+三个可替换点：
+  analysisStep：ReAct 子图 / Deep Agent（默认）/ Supervisor 多专家（实验）
+  历史：PostgreSQL（主）/ MemorySaver（对照）
+  向量：pgvector（主）/ MemoryVectorStore（教学）
+
+四条硬规则：
+  1) 模型只创建一次（CHAT_MODEL）
+  2) 循环必须有硬上限（6 轮工具 / 2 次修订）
+  3) 只流最终回答，中间产物不外流
+  4) 认证在 Guard，授权在 Service；userId 只信 JWT
+
+最值钱的坑：
+  DeepSeek + withStructuredOutput 必须 method:&#39;functionCalling&#39;
+</code></pre>
+<hr>
+<p><strong>下一步建议</strong>：如果想把这份复盘变成「自己的知识」，不要重读，直接做第 10.2 节的三个实验，每做完一个，回到第 4.10 节的数据形态表，用自己的话复述一遍数据是怎么变的。</p>
+</main></body></html>

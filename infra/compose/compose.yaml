@@ -1,0 +1,52 @@
+services:
+  # PostgreSQL + pgvector：为 chat 服务提供关系型存储与向量检索能力。
+  # 选择 pgvector/pgvector 镜像（而不是官方 postgres 镜像）是因为数据库里
+  # document_chunks.embedding 使用 vector 类型，该类型由 pgvector 扩展提供。
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: autix
+    ports:
+      # 暴露到宿主机，方便在宿主环境直接执行 prisma migrate / db:generate / studio
+      - "5432:5432"
+    volumes:
+      # 命名卷持久化数据：容器重建后数据不丢
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      # 通过 pg_isready 探活，避免 chat 在数据库尚未就绪时启动
+      test: ["CMD-SHELL", "pg_isready -U postgres -d autix"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  chat:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile.chat
+    ports:
+      - "4001:4001"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  chat-web:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile.web
+    ports:
+      - "3002:3002"
+    depends_on:
+      chat:
+        condition: service_healthy
+
+volumes:
+  # 顶层声明 db 服务引用的命名卷，compose 才会在首次 up 时创建它。
+  db-data:
