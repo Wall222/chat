@@ -40,8 +40,8 @@ export interface Message {
   conversationId: string;
   role: MessageRole;
   content: string;
-  /** 结构化附加信息（token 用量等），当前页面不展示，保留原始类型。 */
-  metadata: unknown;
+  /** 结构化附加信息。AI 交互协议下，assistant 消息用它携带待渲染的组件。 */
+  metadata: { components?: UIResponse[] } | null;
   createdAt: string;
 }
 
@@ -49,6 +49,20 @@ export interface Message {
 export interface ChatReply {
   conversationId: string;
   reply: string;
+}
+
+/**
+ * 流式聊天中后端推送的「步骤事件」。
+ *
+ * agent 是后端编排层的逻辑节点名（classifier / extract / clarify / analysis /
+ * risk / summary / query / chat）。前端只用于展示进度，不应据此做业务判断——
+ * 真正的结果始终以 done 事件里的完整响应为准。
+ */
+export interface ChatStreamStep {
+  agent: string;
+  status: "succeeded" | "failed";
+  durationMs: number;
+  error?: string;
 }
 
 /* ---------------------------------------------------------------------------
@@ -225,7 +239,7 @@ export interface AIUIResponse {
   components: UIResponse[];
 }
 
-/** 用户在 UI 上的操作，回传给 /api/ui-chat/action。 */
+/** 用户在 UI 上的操作，回传给 /api/conversations/:id/action。 */
 export type UIAction =
   | { type: "selection"; componentId: string; values: string[] }
   | {

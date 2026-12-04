@@ -22,7 +22,7 @@ export interface ComponentRendererProps {
  * 组件映射器：根据 UIResponse.type 分发到对应的 React 组件。
  *
  * 它是「协议 → 界面」的唯一翻译层：
- *   - 上层（AIChatContainer）只管拿到 UIResponse[]；
+ *   - 上层（会话页 chat/page.tsx）只管拿到 UIResponse[]；
  *   - 下层各组件只关心自己的字段，互不感知。
  * 将来新增一种组件类型，只需在这里加一个 case 并实现对应组件。
  *

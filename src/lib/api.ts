@@ -1,8 +1,8 @@
 import type { RequirementResult } from "@autix/contracts";
 import type {
-  AIUIResponse,
   AuthResponse,
   ChatReply,
+  ChatStreamStep,
   Conversation,
   Message,
   UIAction,
@@ -88,7 +88,10 @@ async function apiRequest<T>(
   const data = text ? parseJson(text) : null;
 
   if (!response.ok) {
-    throw new ApiError(extractErrorMessage(data, response.status), response.status);
+    throw new ApiError(
+      extractErrorMessage(data, response.status),
+      response.status,
+    );
   }
 
   return data as T;
@@ -175,27 +178,193 @@ export const api = {
       token,
     }),
 
+  /**
+   * 流式版本：边接收边回调，最终仍返回与 /chat 相同的完整响应。
+   *
+   * 页面可以选择只使用回调做「打字机」渲染，也可以等 Promise resolve 后
+   * 用返回值做最终状态对齐——两者数据来源一致，不会出现「流式内容与落库内容不一致」。
+   */
+  chatStream,
+
+  /**
+   * 回传用户在会话内 UI 组件上的操作，返回该会话最新的完整消息列表。
+   * 返回整段历史而非单条：动作可能触发多 Agent 追加报告，前端直接整体替换最省心。
+   */
+  conversationAction: (token: string, id: string, action: UIAction) =>
+    apiRequest<Message[]>(`/api/conversations/${id}/action`, {
+      method: "POST",
+      body: { action },
+      token,
+    }),
+
   // ---- 需求抽取（无需登录） ----
   extractRequirement: (input: string) =>
     apiRequest<RequirementResult>("/requirement/extract", {
       method: "POST",
       body: { input },
     }),
-
-  // ---- AI UI 协议（无需登录） ----
-  // 与上面的会话接口不同，这两个接口不落库、也不需要鉴权：
-  // 服务端只根据 sessionId 在内存里维护「流程状态」，返回要渲染的 UI 组件。
-  // 复用 apiRequest 即可自动获得 baseURL（NEXT_PUBLIC_API_BASE_URL）拼接与错误翻译。
-  uiChat: (sessionId: string, input: string) =>
-    apiRequest<AIUIResponse>("/api/ui-chat/chat", {
-      method: "POST",
-      body: { sessionId, input },
-    }),
-
-  /** 把用户在 UI 组件上的操作回传，换回下一步要渲染的组件。 */
-  uiAction: (sessionId: string, action: UIAction) =>
-    apiRequest<AIUIResponse>("/api/ui-chat/action", {
-      method: "POST",
-      body: { sessionId, action },
-    }),
 };
+
+/** 流式聊天的回调集合。全部可选：页面可以只关心 token，也可以只等最终 Promise。 */
+export interface ChatStreamHandlers {
+  /** 收到增量文本。调用方按顺序拼接即可。 */
+  onToken?: (chunk: string) => void;
+  /** 某个 Agent 节点完成。仅用于展示进度。 */
+  onStep?: (step: ChatStreamStep) => void;
+}
+
+/**
+ * 流式聊天请求。
+ *
+ * 为什么不用 EventSource？
+ *   - EventSource 只能发 GET，无法携带 input 请求体；
+ *   - EventSource 不能自定义 Authorization 头。
+ * 这里用 fetch + ReadableStream 读取服务端的标准 SSE 帧，鉴权与普通接口完全一致。
+ *
+ * 返回值是 done 事件里的完整响应（与 /chat 相同），因此调用方既可以边收边渲染，
+ * 也可以在结束后用它做一次最终对齐。
+ */
+export async function chatStream(
+  token: string,
+  id: string,
+  input: string,
+  handlers: ChatStreamHandlers = {},
+): Promise<ChatReply> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/api/conversations/${id}/chat/stream`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ input }),
+      },
+    );
+  } catch {
+    throw new ApiError(
+      "无法连接后端服务，请确认 services/chat 已启动（默认 http://localhost:4001）",
+      0,
+    );
+  }
+
+  // 建连前的错误（401/404/400）仍是普通 JSON，不是 SSE；按原方式解析并抛出。
+  if (!response.ok) {
+    const text = await response.text();
+    throw new ApiError(
+      extractErrorMessage(text ? parseJson(text) : null, response.status),
+      response.status,
+    );
+  }
+
+  if (!response.body) {
+    throw new ApiError("当前浏览器不支持流式响应", 0);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let donePayload: ChatReply | null = null;
+  let streamError = "";
+
+  /** 处理一个完整 SSE 帧（event + data）。 */
+  const handleFrame = (frame: string): void => {
+    let event = "message";
+    const dataLines: string[] = [];
+
+    for (const line of frame.split("\n")) {
+      if (line.startsWith("event:")) {
+        event = line.slice("event:".length).trim();
+      } else if (line.startsWith("data:")) {
+        // 按 SSE 规范去掉冒号后的一个可选空格，保留其余内容。
+        dataLines.push(line.slice("data:".length).replace(/^ /, ""));
+      }
+    }
+
+    if (dataLines.length === 0) {
+      return;
+    }
+
+    const data = dataLines.join("\n");
+
+    switch (event) {
+      case "token": {
+        const payload = parseJson(data) as { content?: unknown } | string;
+        if (
+          typeof payload === "object" &&
+          typeof payload.content === "string"
+        ) {
+          handlers.onToken?.(payload.content);
+        }
+        break;
+      }
+      case "step": {
+        const step = parseJson(data) as ChatStreamStep;
+        if (
+          step &&
+          typeof step === "object" &&
+          typeof step.agent === "string"
+        ) {
+          handlers.onStep?.(step);
+        }
+        break;
+      }
+      case "done":
+        donePayload = parseJson(data) as ChatReply;
+        break;
+      case "error": {
+        const payload = parseJson(data) as { message?: unknown };
+        streamError =
+          typeof payload === "object" && typeof payload.message === "string"
+            ? payload.message
+            : "流式响应失败";
+        break;
+      }
+      default:
+        // 未知事件直接忽略：服务端将来新增事件类型时，旧前端仍能正常读完本轮。
+        break;
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      // 最后一段可能只收到半帧，留到下一次 read 再拼。
+      buffer = frames.pop() ?? "";
+
+      for (const frame of frames) {
+        handleFrame(frame);
+      }
+    }
+
+    // 流结束后把 TextDecoder 里可能残留的多字节字符冲出来。
+    buffer += decoder.decode();
+    if (buffer.trim().length > 0) {
+      handleFrame(buffer);
+    }
+  } catch {
+    throw new ApiError("流式连接中断，请重试", 0);
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (streamError) {
+    throw new ApiError(streamError, 500);
+  }
+
+  if (!donePayload) {
+    throw new ApiError("流式响应提前结束，请重试", 0);
+  }
+
+  // donePayload 在 handleFrame（闭包）里赋值，TS 的控制流分析看不到这次写入，
+  // 因此这里显式断言一次；前面的判空已经保证它非 null。
+  return donePayload as ChatReply;
+}

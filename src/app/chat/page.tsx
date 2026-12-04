@@ -10,10 +10,38 @@ import {
 } from "react";
 import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
-import type { Conversation, Message } from "@/lib/types";
+import { ComponentRenderer } from "@/components/ai-ui/ComponentRenderer";
+import type {
+  ChatStreamStep,
+  Conversation,
+  Message,
+  UIAction,
+} from "@/lib/types";
 
 /** 本地乐观消息的 id 前缀。真实消息 id 由数据库生成（uuid），以此区分两类来源。 */
 const LOCAL_ID_PREFIX = "local-";
+
+/**
+ * 后端 Agent 逻辑名 → 中文步骤名。
+ *
+ * 只用于「思考中」的状态文案：后端新增节点时这里没跟上也不会报错，
+ * 会自动退化为显示原始英文名（见 stepText）。
+ */
+const STEP_LABELS: Record<string, string> = {
+  classifier: "意图识别",
+  extract: "需求抽取",
+  clarify: "完整性检查",
+  analysis: "需求分析",
+  risk: "风险评估",
+  summary: "报告生成",
+  query: "需求查询",
+  chat: "回复生成",
+};
+
+function stepText(step: ChatStreamStep): string {
+  const label = STEP_LABELS[step.agent] ?? step.agent;
+  return step.status === "failed" ? `${label}失败，正在兜底…` : `${label}完成…`;
+}
 
 /** 生成本地占位消息。用于在等待后端响应时先把用户气泡渲染出来。 */
 function createLocalMessage(
@@ -53,10 +81,23 @@ export default function ChatPage() {
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [creating, setCreating] = useState(false);
   const [sending, setSending] = useState(false);
+  /** 已收到的流式文本。单独存一份，避免每来一个 token 就改动 messages 数组。 */
+  const [streamingText, setStreamingText] = useState("");
+  /** 「思考中」的文案，由 step 事件驱动（如「需求抽取完成…」）。 */
+  const [activity, setActivity] = useState("");
   const [error, setError] = useState("");
 
   /** 消息区底部的锚点：每次消息变化时滚到它，实现「自动滚到底」。 */
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  /**
+   * 当前选中的会话 id 的「最新值」。
+   *
+   * 为什么需要 ref？流式回调在请求发出时就被闭包捕获了，其中的 activeId 是旧值。
+   * 如果用户在流式过程中切换到别的会话，旧请求的 token 仍会继续回调；
+   * 用 ref 对比「现在真正选中的会话」，就能把迟到的 token / 消息丢弃，避免串台。
+   */
+  const activeIdRef = useRef<string | null>(activeId);
 
   /**
    * 统一的错误处理。
@@ -105,6 +146,11 @@ export default function ChatPage() {
     void loadConversations();
   }, [ready, token, loadConversations]);
 
+  // 把「当前会话」同步到 ref，供流式回调判断自己是否已经过时。
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
   /**
    * 选中的会话变化时加载其消息。
    *
@@ -113,6 +159,10 @@ export default function ChatPage() {
    * 组件卸载或 activeId 变化时把 cancelled 置为 true，晚到的响应直接丢弃。
    */
   useEffect(() => {
+    // 切换会话时上一轮的流式残留必须清掉，否则会显示在另一个会话里。
+    setStreamingText("");
+    setActivity("");
+
     if (!token || !activeId) {
       setMessages([]);
       return;
@@ -140,10 +190,11 @@ export default function ChatPage() {
     };
   }, [token, activeId, handleError]);
 
-  // 消息列表或「正在发送」变化时滚到底部：新消息与「思考中」提示都要可见。
+  // 消息列表、流式文本或「正在发送」变化时滚到底部：
+  // 新消息、逐 token 输出与「思考中」提示都要始终可见。
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, sending]);
+  }, [messages, sending, streamingText]);
 
   /** 新建会话并立即选中它。 */
   async function handleCreate() {
@@ -213,22 +264,73 @@ export default function ChatPage() {
     }
 
     setError("");
-    const optimistic = createLocalMessage(activeId, "USER", content);
+    // 捕获本次请求所属的会话：流式过程中用户可能切走，迟到的事件要据此丢弃。
+    const conversationId = activeId;
+    const optimistic = createLocalMessage(conversationId, "USER", content);
     setMessages((prev) => [...prev, optimistic]);
     setInput("");
     setSending(true);
+    setStreamingText("");
+    setActivity("正在识别意图…");
 
     try {
-      const { reply } = await api.chat(token, activeId, content);
-      setMessages((prev) => [
-        ...prev,
-        createLocalMessage(activeId, "ASSISTANT", reply),
-      ]);
+      // 流式接口与 /chat 走同一条业务链路，区别只是边跑边推 token 与步骤事件。
+      // 这里不把流式文本塞进 messages：它是「尚未落库的临时内容」，
+      // 等 done 之后统一重新拉取历史，界面状态与数据库就自然对齐了。
+      await api.chatStream(token, conversationId, content, {
+        onToken: (chunk) => {
+          if (activeIdRef.current === conversationId) {
+            setStreamingText((prev) => prev + chunk);
+          }
+        },
+        onStep: (step) => {
+          if (activeIdRef.current === conversationId) {
+            setActivity(stepText(step));
+          }
+        },
+      });
+
+      // 用户已切到别的会话：本轮结果仍然落库了，但不应覆盖当前界面。
+      if (activeIdRef.current !== conversationId) {
+        return;
+      }
+
+      // 组件随 assistant 消息的 metadata 返回，重新拉取整段历史即可拿到（含澄清组件）。
+      const list = await api.listMessages(token, conversationId);
+      setMessages(list);
+      setStreamingText("");
       // 后端在写入消息时会刷新会话的 updatedAt，这里重新拉列表让侧栏顺序跟上。
       void loadConversations();
     } catch (caught) {
-      setMessages((prev) => prev.filter((item) => item.id !== optimistic.id));
-      setInput(content);
+      // 只在用户仍停留在原会话时回滚界面；否则会把另一个会话的输入框改掉。
+      if (activeIdRef.current === conversationId) {
+        setMessages((prev) => prev.filter((item) => item.id !== optimistic.id));
+        setInput(content);
+        setStreamingText("");
+      }
+      handleError(caught);
+    } finally {
+      setSending(false);
+      setActivity("");
+    }
+  }
+
+  /**
+   * 处理用户在消息内组件上的操作（选择 / 提交表单 / 确认 / 点按钮）：
+   * 回传后端推进交互流程，后端返回该会话最新消息列表，直接替换即可（组件随之更新）。
+   */
+  async function handleAction(action: UIAction) {
+    if (!token || !activeId || sending) {
+      return;
+    }
+
+    setError("");
+    setSending(true);
+    try {
+      const list = await api.conversationAction(token, activeId, action);
+      setMessages(list);
+      void loadConversations();
+    } catch (caught) {
       handleError(caught);
     } finally {
       setSending(false);
@@ -236,6 +338,13 @@ export default function ChatPage() {
   }
 
   // ---- 渲染分支 ----
+
+  // 只有最后一条 assistant 消息里的组件可交互；
+  // 更早的组件对应已经翻篇的流程节点，点击会与服务端当前状态错位。
+  const lastAssistantIndex = messages.reduce(
+    (acc, message, index) => (message.role === "ASSISTANT" ? index : acc),
+    -1,
+  );
 
   if (!ready) {
     return (
@@ -331,16 +440,29 @@ export default function ChatPage() {
                   还没有消息，在下方输入框说点什么吧。
                 </p>
               ) : (
-                messages.map((message) => (
-                  <MessageBubble key={message.id} message={message} />
+                messages.map((message, index) => (
+                  <MessageBubble
+                    key={message.id}
+                    message={message}
+                    disabled={sending || index !== lastAssistantIndex}
+                    onAction={handleAction}
+                  />
                 ))
               )}
 
-              {/* 「思考中」占位：让用户明确知道请求已发出、正在等模型回复 */}
-              {sending ? (
+              {/* 流式输出 / 「思考中」占位：
+                  有 token 时直接渲染增量文本（打字机效果），
+                  还没有 token（分类、抽取等前置步骤）时显示当前步骤文案。 */}
+              {streamingText ? (
+                <div className="flex justify-start">
+                  <div className="w-fit max-w-[75%] whitespace-pre-wrap break-words rounded-2xl rounded-bl-sm bg-neutral-100 px-3 py-2 text-sm text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100">
+                    {streamingText}
+                  </div>
+                </div>
+              ) : sending ? (
                 <div className="flex justify-start">
                   <span className="rounded-2xl rounded-bl-sm bg-neutral-100 px-3 py-2 text-sm text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400">
-                    正在思考…
+                    {activity || "正在思考…"}
                   </span>
                 </div>
               ) : null}
@@ -395,21 +517,45 @@ export default function ChatPage() {
  * 单条消息气泡。
  *
  * 用 role 决定对齐方向与配色：用户消息靠右（蓝底白字），助手消息靠左（灰底）。
- * 这是一种零成本却非常有效的可读性设计——用户扫一眼就能分清「谁说的」。
+ * 助手消息若在 metadata 里携带了 UI 组件（AI 交互协议），则在文本下方用
+ * ComponentRenderer 渲染——组件与会话历史一起落库，因此刷新后能原样回放。
  */
-function MessageBubble({ message }: { message: Message }) {
+function MessageBubble({
+  message,
+  disabled,
+  onAction,
+}: {
+  message: Message;
+  disabled: boolean;
+  onAction: (action: UIAction) => void;
+}) {
   const isUser = message.role === "USER";
+  const components = message.metadata?.components ?? [];
 
   return (
     <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
-      <div
-        className={`max-w-[75%] whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-sm ${
-          isUser
-            ? "rounded-br-sm bg-indigo-600 text-white"
-            : "rounded-bl-sm bg-neutral-100 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
-        }`}
-      >
-        {message.content}
+      <div className={`space-y-3 ${isUser ? "max-w-[75%]" : "w-full"}`}>
+        {message.content ? (
+          <div
+            className={`whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-sm ${
+              isUser
+                ? "rounded-br-sm bg-indigo-600 text-white"
+                : "w-fit max-w-[75%] rounded-bl-sm bg-neutral-100 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
+            }`}
+          >
+            {message.content}
+          </div>
+        ) : null}
+
+        {/* assistant 消息附带的交互组件：按协议分发到 8 种组件 */}
+        {components.map((component, componentIndex) => (
+          <ComponentRenderer
+            key={`${message.id}-${componentIndex}`}
+            response={component}
+            onAction={onAction}
+            disabled={disabled}
+          />
+        ))}
       </div>
     </div>
   );
