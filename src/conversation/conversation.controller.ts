@@ -146,15 +146,31 @@ export class ConversationController {
       throw new BadRequestException('input 不能为空');
     }
 
+    // 纯文本补充模式：用户此前已经填过表单、被澄清闸门打回，
+    // 此时把「已填详情 + 本轮文本」合并后送去分析，而不是让他再选一次类型。
+    const previousState =
+      await this.conversationService.getInteractionState(conversationId);
+    const supplementing = this.interaction.isAwaitingSupplement(previousState);
+    const analysisInput =
+      supplementing && previousState
+        ? this.interaction.buildSupplementInput(previousState, input)
+        : input;
+
     const result = await this.advancedAnalysis.analyze(
       userId,
       conversationId,
-      input,
+      analysisInput,
+      supplementing ? { suppressClarificationComponents: true } : undefined,
     );
 
-    // 依据本轮结果同步交互状态：需要澄清则初始化为 idle（组件已由 analyze 写进
-    // assistant 消息的 metadata，供用户随后操作），否则清空可能残留的旧流程状态。
-    await this.interaction.syncInteractionState(conversationId, result);
+    // 依据本轮结果同步交互状态：普通闲聊需要澄清则初始化为 idle；
+    // 纯文本补充模式下仍不足则保持 awaiting_supplement（不重新发选择卡），
+    // 分析成功则推进到需求评审。
+    await this.interaction.syncInteractionState(
+      conversationId,
+      result,
+      previousState,
+    );
 
     return result;
   }
@@ -165,7 +181,6 @@ export class ConversationController {
    *
    *   event: step  → { agent, status, durationMs, error? }（每个 Agent 跑完一次）
    *   event: token → { content }（最终回答的增量文本）
-   *   event: reset → {}（报告被 Critic 打回重写，前端应清空已渲染内容）
    *   event: done  → 完整 AdvancedAnalysisResult（含最终 reply）
    *   event: error → { message }（建连后的异常；建连前的参数/鉴权错误仍走普通 HTTP 错误）
    *
@@ -194,6 +209,16 @@ export class ConversationController {
       throw new BadRequestException('input 不能为空');
     }
 
+    // 与 /chat 一样：若处于「纯文本补充」阶段，把已填详情与本轮文本合并，
+    // 并抑制澄清后的选择卡（表单只填一次）。
+    const previousState =
+      await this.conversationService.getInteractionState(conversationId);
+    const supplementing = this.interaction.isAwaitingSupplement(previousState);
+    const analysisInput =
+      supplementing && previousState
+        ? this.interaction.buildSupplementInput(previousState, input)
+        : input;
+
     // ① SSE 必需的响应头。参数含义与 SseController 相同：
     //    no-transform / X-Accel-Buffering 都是为了阻止代理缓冲，保证「逐 token」真的逐 token。
     response.setHeader('Content-Type', 'text/event-stream');
@@ -217,18 +242,22 @@ export class ConversationController {
       const result = await this.advancedAnalysis.analyze(
         userId,
         conversationId,
-        input,
+        analysisInput,
         {
           stream: {
             onToken: (chunk) => send('token', { content: chunk }),
-            onReset: () => send('reset', {}),
           },
           onStep: (step) => send('step', step),
+          suppressClarificationComponents: supplementing,
         },
       );
 
       // 与 /chat 保持同样的收尾顺序：先落交互状态，再通知前端「本轮结束」。
-      await this.interaction.syncInteractionState(conversationId, result);
+      await this.interaction.syncInteractionState(
+        conversationId,
+        result,
+        previousState,
+      );
       send('done', result);
     } catch (error) {
       this.logger.error(

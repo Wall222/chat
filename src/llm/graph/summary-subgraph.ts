@@ -165,15 +165,37 @@ export function createSummarySubGraph(
   model: ChatOpenAI,
   stream?: AnalysisStreamSink,
 ) {
-  // 把回调包成局部箭头函数再传下去：
-  // 1) 避免 `stream?.onToken` 作为裸方法引用丢失 this（oxlint unbound-method）；
-  // 2) 没有流式出口时保持 undefined，generateText 就会走 invoke，而不是空转 stream。
-  const onToken = stream?.onToken
+  // 最终输出出口。注意：actor / refine 的 token 不直接推给前端，
+  // 而是先写入 draftBuffer；只有确认这一版是最终报告时才一次性 flush。
+  // 这样 Critic 打回重写时，用户不会看到「初版 → 清空 → 重写版」的闪动与重复。
+  const emitToken = stream?.onToken
     ? (chunk: string) => stream.onToken?.(chunk)
     : undefined;
 
+  // 当前这版报告的完整草稿；每次 actor / refine 重新生成前清空。
+  let draftBuffer = '';
+
+  // 生成阶段只收集、不推送；没有流式出口时保持 undefined，generateText 会走 invoke。
+  const collectToken = emitToken
+    ? (chunk: string) => {
+        draftBuffer += chunk;
+      }
+    : undefined;
+
+  /** 确认草稿就是最终版本后，一次性推给前端。 */
+  function flushDraft(): void {
+    if (!emitToken || draftBuffer.length === 0) {
+      return;
+    }
+    emitToken(draftBuffer);
+    draftBuffer = '';
+  }
+
   // actorNode：生成初版报告。把「原始需求 + 提取 + 分析 + 风险」四份输入拼成提示词。
   async function actorNode(state: SummaryStateValue) {
+    // 新的一版开始：丢掉上一版可能残留的草稿。
+    draftBuffer = '';
+
     const summary = await generateText(
       model,
       [
@@ -190,7 +212,7 @@ export function createSummarySubGraph(
 请生成完整的综合报告。`,
         ),
       ],
-      onToken,
+      collectToken,
     );
 
     return { summary };
@@ -219,14 +241,27 @@ ${state.summary ?? ''}
     console.log(`[Critic] pass=${result.pass}, critique=${result.critique}`);
 
     // 通过时把 critique 归一化为空字符串——因为「空 critique」正是 shouldRefine 判定「通过」的信号。
-    return { critique: result.pass ? '' : result.critique };
+    const finalCritique = result.pass ? '' : result.critique;
+
+    // 这里与 shouldRefine 使用同一套判定，决定这一版是不是最终报告：
+    //   - 评审通过（critique 为空）→ 最终版；
+    //   - 达到修订上限 → 也强制收口，当前这版就是最终版；
+    //   - 否则还要 refine，丢弃这版草稿，不让用户看到中间产物。
+    const reachedLimit = state.reviseCount >= MAX_REVISIONS;
+    if (finalCritique.trim() === '' || reachedLimit) {
+      flushDraft();
+    } else {
+      draftBuffer = '';
+    }
+
+    return { critique: finalCritique };
   }
 
   // refineNode：根据评审意见修订报告，并让修订次数 +1。
   async function refineNode(state: SummaryStateValue) {
-    // 修订会整篇重写报告：先通知前端清空已渲染的初版，
-    // 否则「初版 + 修订版」会首尾相接，看起来像两份互相矛盾的报告。
-    stream?.onReset?.();
+    // 修订会整篇重写报告。因为上一版从未推给前端（只在 draftBuffer 里），
+    // 这里只需清空草稿，不需要通知前端清屏，也就不会出现「刷新后重复」。
+    draftBuffer = '';
 
     const summary = await generateText(
       model,
@@ -244,7 +279,7 @@ ${state.critique}
 请根据评审意见修订报告，只改有问题的地方。`,
         ),
       ],
-      onToken,
+      collectToken,
     );
 
     console.log(`[Refine] reviseCount=${state.reviseCount + 1}`);

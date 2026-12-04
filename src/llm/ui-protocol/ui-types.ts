@@ -274,7 +274,8 @@ export type RequirementFlowStage =
   | 'idle' // 会话开始，尚未选择需求类型
   | 'collecting_details' // 已选类型，正在收集需求详情
   | 'confirming' // 详情已填，等待用户确认提交
-  | 'completed'; // 已提交完成
+  | 'completed' // 已提交完成（分析成功后进入评审/排期）
+  | 'awaiting_supplement'; // 已填过表单但被澄清闸门打回，改为纯文本补充
 
 /**
  * generateUIResponse 的可选上下文。

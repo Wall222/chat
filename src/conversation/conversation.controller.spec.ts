@@ -10,7 +10,10 @@ function createController(overrides: {
   const handleAction = overrides.handleAction ?? vi.fn().mockResolvedValue([]);
 
   const controller = new ConversationController(
-    { findById } as never,
+    {
+      findById,
+      getInteractionState: vi.fn().mockResolvedValue(null),
+    } as never,
     {} as never,
     {} as never,
     { handleAction } as never,
@@ -20,7 +23,7 @@ function createController(overrides: {
 }
 
 describe('ConversationController.chatStream', () => {
-  it('按 step → token → reset → done 顺序写 SSE，并在结束时关闭响应', async () => {
+  it('按 step → token → done 顺序写 SSE，并在结束时关闭响应', async () => {
     const frames: string[] = [];
 
     // 最小可用的 Response 替身：只实现 SSE 路径真正会用到的方法。
@@ -45,7 +48,7 @@ describe('ConversationController.chatStream', () => {
         _input: string,
         options: {
           onStep: (step: unknown) => void;
-          stream: { onToken: (chunk: string) => void; onReset: () => void };
+          stream: { onToken: (chunk: string) => void };
         },
       ) => {
         options.onStep({
@@ -53,19 +56,25 @@ describe('ConversationController.chatStream', () => {
           status: 'succeeded',
           durationMs: 1,
         });
-        options.stream.onToken('你好');
-        options.stream.onReset();
-        options.stream.onToken('世界');
+        // 摘要子图只推送最终版本，因此这里模拟一次完整输出。
+        options.stream.onToken('你好世界');
         return { status: 'completed', reply: '你好世界' };
       },
     );
 
     const syncInteractionState = vi.fn().mockResolvedValue(undefined);
     const controller = new ConversationController(
-      { findById: vi.fn().mockResolvedValue({ id: 'c1' }) } as never,
+      {
+        findById: vi.fn().mockResolvedValue({ id: 'c1' }),
+        getInteractionState: vi.fn().mockResolvedValue(null),
+      } as never,
       {} as never,
       { analyze } as never,
-      { syncInteractionState } as never,
+      {
+        syncInteractionState,
+        isAwaitingSupplement: vi.fn().mockReturnValue(false),
+        buildSupplementInput: vi.fn(),
+      } as never,
     );
 
     await controller.chatStream(
@@ -79,17 +88,21 @@ describe('ConversationController.chatStream', () => {
     const output = frames.join('');
     expect(output).toContain('event: step');
     expect(output).toContain('event: token');
-    expect(output).toContain('"content":"你好"');
-    expect(output).toContain('event: reset');
+    expect(output).toContain('"content":"你好世界"');
+    expect(output).not.toContain('event: reset');
     expect(output).toContain('event: done');
     expect(response.setHeader).toHaveBeenCalledWith(
       'Content-Type',
       'text/event-stream',
     );
-    expect(syncInteractionState).toHaveBeenCalledWith('c1', {
-      status: 'completed',
-      reply: '你好世界',
-    });
+    expect(syncInteractionState).toHaveBeenCalledWith(
+      'c1',
+      {
+        status: 'completed',
+        reply: '你好世界',
+      },
+      null,
+    );
     expect(response.end).toHaveBeenCalledTimes(1);
   });
 });

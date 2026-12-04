@@ -113,6 +113,32 @@ describe('AdvancedAnalysisService 澄清时附加组件', () => {
     expect(lastCall[3]).toBeUndefined();
   });
 
+  it('suppressClarificationComponents 时不下发选择卡，改为纯文本补充提示', async () => {
+    const addMessage = vi.fn().mockResolvedValue({});
+    const startResponse = vi.fn();
+    const service = createService({
+      orchestrate: vi.fn().mockResolvedValue({
+        mode: 'fixed',
+        status: 'need_clarification',
+        clarificationQuestions: ['核心目标是什么？'],
+        usedAgents: [],
+        fallback: null,
+        steps: [],
+        report: null,
+      }),
+      addMessage,
+      startResponse,
+    });
+
+    const result = await service.analyze('u1', 'c1', '补充说明', {
+      suppressClarificationComponents: true,
+    });
+
+    expect(result.components.map((c) => c.type)).toEqual(['text']);
+    // 纯文本补充模式下不应该再生成「选择需求类型」卡片。
+    expect(startResponse).not.toHaveBeenCalled();
+  });
+
   it('长历史先裁剪再压缩：编排层拿到摘要与最近消息，而不是全部原文', async () => {
     const history = Array.from(
       { length: 25 },

@@ -34,6 +34,13 @@ export interface UIFlowState {
   requirementTypeLabel?: string;
   /** 用户在 form 组件里填写的详情（字段名 → 值）。 */
   details?: Record<string, string | number>;
+  /**
+   * 分析完成后的阶段（仅 stage = completed 时有意义）：
+   *   - review：报告已产出，正在需求评审；
+   *   - schedule：评审已通过，正在排期开发；
+   *   - 缺省：分析失败转人工，流程停在需求分析。
+   */
+  completedPhase?: 'review' | 'schedule';
 }
 
 /** 一次推进的结果：新状态 + 要返回给前端的回复。 */
@@ -86,6 +93,8 @@ const EXPECTED_ACTION_TYPE: Record<RequirementFlowStage, UIAction['type']> = {
   collecting_details: 'form',
   confirming: 'confirmation',
   completed: 'action_buttons',
+  // 被澄清闸门打回后只接受纯文本补充：表单信息已经收过一次，不再要求重填。
+  awaiting_supplement: 'text',
 };
 
 @Injectable()
@@ -99,7 +108,9 @@ export class UIFlowService {
   startResponse(): AIUIResponse {
     return {
       message: '请选择需求类型，我会据此收集需求详情。',
-      components: [this.buildTypeSelection()],
+      // 进度条 + 选择卡：首次进入和被澄清闸门打回时都会走到这里，
+      // 统一把进度条拉回第 0 步，用户能直观看到「流程回到了提交需求」。
+      components: [this.buildSteps(0), this.buildTypeSelection()],
     };
   }
 
@@ -214,6 +225,9 @@ export class UIFlowService {
     }
 
     // 已确认 → 本次提交流程走完，流程推进到「需求分析」阶段。
+    // 注意：这里只返回「分析中」的进度条，不返回操作按钮——
+    // 真正的报告与后续动作要等 analyze 跑完后再由 afterAnalysisResponse 生成，
+    // 否则按钮会先于报告出现，等报告消息落库后又变成历史组件而不可点。
     const nextState: UIFlowState = {
       ...state,
       stage: 'completed',
@@ -224,9 +238,40 @@ export class UIFlowService {
       response: {
         message: '需求已提交，正在进入需求分析阶段。',
         // current = 1：第一步「提交需求」已完成，「需求分析」成为当前步骤。
-        components: [this.buildSteps(1), this.buildCompletionActions()],
+        components: [this.buildSteps(1)],
       },
     };
+  }
+
+  /**
+   * 分析结束后的收尾回复：把「进度条 + 后续操作」放进一条新的 assistant 消息。
+   *
+   * 为什么单独一个方法？
+   *   分析结果只有跑完才知道，而它是决定流程能否向前的唯一依据：
+   *   - completed：自动推进到「需求评审」，并提供「评审通过，进入排期」；
+   *   - failed：停在「需求分析」，只给查看列表 / 重新提交，不假装已评审。
+   *   由状态机统一生成组件，保证进度条与按钮永远和真实阶段一致。
+   */
+  afterAnalysisResponse(
+    state: UIFlowState,
+    status: 'completed' | 'failed',
+  ): AIUIResponse {
+    if (status === 'failed') {
+      return {
+        message: '需求分析未完成，已转入人工复核。你可以查看需求列表或重新提交需求。',
+        components: [
+          this.buildSteps(1),
+          this.buildCompletionActions(undefined),
+        ],
+      };
+    }
+
+    // 分析成功 → 自动进入评审阶段（completedPhase = review）。
+    return this.renderCompleted({
+      ...state,
+      stage: 'completed',
+      completedPhase: 'review',
+    });
   }
 
   /** 用户点击了操作按钮。 */
@@ -240,7 +285,36 @@ export class UIFlowService {
           state,
           response: {
             message: '这是最近提交的需求列表。',
-            components: [this.buildRequirementTable(state)],
+            // 表格之后重新带上进度条与后续动作：
+            // 只返回表格会让这条消息变成最后一条、表格下面没有按钮，
+            // 用户就再也点不到「评审通过 / 再提一个」了。
+            components: [
+              this.buildRequirementTable(state),
+              ...this.renderCompleted(state).components,
+            ],
+          },
+        };
+
+      case 'pass_review':
+        // 只有评审阶段才能通过；其它阶段点进来（旧组件/伪造请求）保持原状态。
+        if (state.stage !== 'completed' || state.completedPhase !== 'review') {
+          return {
+            state,
+            response: {
+              message: '当前阶段不需要评审确认。',
+              components: this.renderStage(state).components,
+            },
+          };
+        }
+
+        return {
+          state: { ...state, completedPhase: 'schedule' },
+          response: {
+            message: '评审已通过，已进入排期开发阶段。',
+            components: [
+              this.buildSteps(3),
+              this.buildCompletionActions('schedule'),
+            ],
           },
         };
 
@@ -250,7 +324,7 @@ export class UIFlowService {
           state: { stage: 'idle' },
           response: {
             message: '好的，请选择新需求的类型。',
-            components: [this.buildTypeSelection()],
+            components: [this.buildSteps(0), this.buildTypeSelection()],
           },
         };
 
@@ -278,7 +352,7 @@ export class UIFlowService {
       case 'idle':
         return {
           message: '请先选择需求类型。',
-          components: [this.buildTypeSelection()],
+          components: [this.buildSteps(0), this.buildTypeSelection()],
         };
       case 'collecting_details':
         return {
@@ -291,11 +365,54 @@ export class UIFlowService {
           components: [this.buildConfirmation(state), this.buildSteps(0)],
         };
       case 'completed':
+        return this.renderCompleted(state);
+      case 'awaiting_supplement':
         return {
-          message: '需求已提交，正在进入需求分析阶段。',
-          components: [this.buildSteps(1), this.buildCompletionActions()],
+          message:
+            '已保留你之前填写的需求信息。请直接在输入框补充下面的内容后发送，无需重新选择类型或填写表单。',
+          components: [
+            this.buildSteps(1),
+            {
+              type: 'text',
+              content: '补充示例：核心目标是……；使用角色是……；关键约束是……。',
+            },
+          ],
         };
     }
+  }
+
+  /**
+   * 分析完成后的阶段渲染（completed 阶段专用）。
+   * completedPhase 决定进度条停在哪一步，以及提供哪些下一步动作。
+   */
+  private renderCompleted(state: UIFlowState): AIUIResponse {
+    if (state.completedPhase === 'review') {
+      return {
+        message: '需求分析已完成，已进入需求评审阶段。',
+        components: [
+          this.buildSteps(2),
+          this.buildCompletionActions('review'),
+        ],
+      };
+    }
+
+    if (state.completedPhase === 'schedule') {
+      return {
+        message: '评审已通过，已进入排期开发阶段。',
+        components: [
+          this.buildSteps(3),
+          this.buildCompletionActions('schedule'),
+        ],
+      };
+    }
+
+    return {
+      message: '需求分析未完成，已转入人工复核。',
+      components: [
+        this.buildSteps(1),
+        this.buildCompletionActions(undefined),
+      ],
+    };
   }
 
   /** 需求类型选择卡片。 */
@@ -417,14 +534,33 @@ export class UIFlowService {
     };
   }
 
-  /** 流程完成后的下一步动作按钮组。 */
-  private buildCompletionActions(): UIActionButtonsComponent {
+  /**
+   * 分析结束后的下一步动作按钮组。
+   * @param phase 当前完成态：review 额外提供「评审通过」；schedule / undefined 只保留通用动作。
+   */
+  private buildCompletionActions(
+    phase?: 'review' | 'schedule',
+  ): UIActionButtonsComponent {
     return {
       type: 'action_buttons',
       id: 'requirement-next-actions',
       title: '接下来',
       buttons: [
-        { value: 'view_list', label: '查看需求列表', style: 'primary' },
+        ...(phase === 'review'
+          ? [
+              {
+                value: 'pass_review',
+                label: '评审通过，进入排期',
+                style: 'primary' as const,
+              },
+            ]
+          : []),
+        {
+          value: 'view_list',
+          label: '查看需求列表',
+          // 评审阶段把主按钮让给「评审通过」，其它阶段「查看列表」是主操作。
+          style: phase === 'review' ? undefined : ('primary' as const),
+        },
         { value: 'create_another', label: '再提一个需求' },
       ],
     };

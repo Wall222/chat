@@ -6,13 +6,11 @@
  *   - 放进 State 会让 LangGraph 的 checkpoint / 子图合并都多背一份不断增长的字符串；
  *   - 用回调旁路传出后，图的状态仍然只保存最终结果，职责边界清晰。
  *
- * onReset 的存在是因为「最终回答」并非一次生成就固定：
- * summary 子图的 Critic 可能打回初版并触发 refine 重写。此时前端必须清空
- * 已经渲染的初版，否则用户会看到两份报告首尾相接。
+ * 关于 Critic 重写：摘要子图内部会先把每一版草稿缓存在本地，
+ * 只有确认是最终版本后才通过 onToken 一次性推出。
+ * 因此前端只会收到一份最终报告，不会出现「初版 → 清空 → 重写版」的抖动。
  */
 export interface AnalysisStreamSink {
   /** 收到一个增量文本片段。调用方负责按顺序拼接。 */
   onToken?(chunk: string): void;
-  /** 最终回答被重新生成（例如 Critic 未通过触发 refine），调用方应清空已渲染内容。 */
-  onReset?(): void;
 }

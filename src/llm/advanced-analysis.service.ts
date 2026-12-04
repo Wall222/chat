@@ -102,6 +102,12 @@ export interface AnalyzeOptions {
   stream?: AnalysisStreamSink;
   /** 每个 Agent 节点的完成事件，用于前端展示进度。 */
   onStep?: (step: OrchestratorStep) => void;
+  /**
+   * 为 true 时不挂「选择需求类型」卡片。
+   * 用于用户已经填过表单、被澄清闸门打回后改为纯文本补充的场景：
+   * 此时再让用户重新选类型/填表就是重复收集，应该直接引导他在输入框补充。
+   */
+  suppressClarificationComponents?: boolean;
 }
 
 /**
@@ -234,9 +240,20 @@ export class AdvancedAnalysisService {
     // 需要澄清时，把澄清追问升级为可交互组件（选择需求类型）。
     // 组件要随消息落库，才能刷新后回放，因此必须走 MessageService 直接写 metadata
     // （DbChatMessageHistory 只会写 response_metadata，装不下业务组件）。
+    //
+    // 例外：用户已经填过表单、被闸门打回后改为纯文本补充时，不再下发选择卡，
+    // 只给一条「直接在输入框补充」的提示，避免重复收集同样的信息。
     const components: UIResponse[] =
       result.status === 'need_clarification'
-        ? this.uiFlow.startResponse().components
+        ? options.suppressClarificationComponents
+          ? [
+              {
+                type: 'text',
+                content:
+                  '已保留此前填写的需求类型与详情。请直接在输入框补充上述信息后发送，无需重新选择类型或填写表单。',
+              },
+            ]
+          : this.uiFlow.startResponse().components
         : [];
 
     await history.addUserMessage(input);
@@ -380,8 +397,11 @@ function buildConclusion(result: OrchestratorResult): string {
   }
 
   if (result.status === 'need_clarification') {
+    // 明确告知「被澄清闸门打回」以及缺什么：
+    // 只说「需要补充信息」会让用户误以为流程还在继续，不清楚为什么没有报告。
     return [
-      '需要补充以下信息后才能继续分析：',
+      '【澄清闸门】当前需求信息不足，本次未生成分析报告，已退回补充阶段。',
+      '请确认/补充以下信息后重试：',
       ...result.clarificationQuestions.map(
         (question, index) => `${index + 1}. ${question}`,
       ),

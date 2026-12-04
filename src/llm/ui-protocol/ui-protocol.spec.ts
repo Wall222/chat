@@ -22,11 +22,12 @@ function reachConfirmingStage(service: UIFlowService, from: UIFlowState) {
 }
 
 describe('UIFlowService（无状态）', () => {
-  it('initialState 为 idle，startResponse 返回选择卡', () => {
+  it('initialState 为 idle，startResponse 返回进度条 + 选择卡', () => {
     const service = new UIFlowService();
 
     expect(service.initialState()).toEqual({ stage: 'idle' });
     expect(service.startResponse().components.map((c) => c.type)).toEqual([
+      'steps',
       'selection',
     ]);
   });
@@ -108,5 +109,71 @@ describe('UIFlowService（无状态）', () => {
     });
 
     expect(state.stage).toBe('idle');
+  });
+
+  it('分析成功后自动进入需求评审，并保留可点击的后续动作', () => {
+    const service = new UIFlowService();
+    const confirming = reachConfirmingStage(service, service.initialState());
+    const { state } = service.advance(confirming.state, {
+      type: 'confirmation',
+      componentId: 'submit-analysis',
+      confirmed: true,
+    });
+
+    const response = service.afterAnalysisResponse(state, 'completed');
+    const steps = response.components.find((c) => c.type === 'steps');
+    const actions = response.components.find((c) => c.type === 'action_buttons');
+
+    expect(steps).toMatchObject({ type: 'steps', current: 2 });
+    expect(actions?.buttons.map((b) => b.value)).toContain('pass_review');
+  });
+
+  it('评审通过后进入排期开发（current=3）', () => {
+    const service = new UIFlowService();
+    const confirming = reachConfirmingStage(service, service.initialState());
+    const submitted = service.advance(confirming.state, {
+      type: 'confirmation',
+      componentId: 'submit-analysis',
+      confirmed: true,
+    });
+
+    const { state, response } = service.advance(
+      { ...submitted.state, completedPhase: 'review' },
+      {
+        type: 'action_buttons',
+        componentId: 'requirement-next-actions',
+        value: 'pass_review',
+      },
+    );
+
+    expect(state.completedPhase).toBe('schedule');
+    expect(response.components.find((c) => c.type === 'steps')).toMatchObject({
+      current: 3,
+    });
+  });
+
+  it('查看需求列表后仍带进度条与后续按钮，避免按钮被后续消息挤掉', () => {
+    const service = new UIFlowService();
+    const confirming = reachConfirmingStage(service, service.initialState());
+    const submitted = service.advance(confirming.state, {
+      type: 'confirmation',
+      componentId: 'submit-analysis',
+      confirmed: true,
+    });
+
+    const { response } = service.advance(
+      { ...submitted.state, completedPhase: 'review' },
+      {
+        type: 'action_buttons',
+        componentId: 'requirement-next-actions',
+        value: 'view_list',
+      },
+    );
+
+    expect(response.components.map((c) => c.type)).toEqual([
+      'table',
+      'steps',
+      'action_buttons',
+    ]);
   });
 });

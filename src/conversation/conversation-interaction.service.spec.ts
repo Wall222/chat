@@ -22,6 +22,11 @@ function create(overrides?: Record<string, unknown>) {
           components: [{ type: 'text', content: 'x' }],
         },
       }),
+      // 分析结束后的收尾回复；具体内容由 UIFlowService 单测覆盖，这里只关心被调用。
+      afterAnalysisResponse: vi.fn().mockReturnValue({
+        message: '分析已完成',
+        components: [{ type: 'action_buttons', id: 'a', buttons: [] }],
+      }),
     },
     advancedAnalysis: { analyze: vi.fn().mockResolvedValue({}) },
     ...(overrides ?? {}),
@@ -68,9 +73,10 @@ describe('ConversationInteractionService', () => {
     expect(deps.advancedAnalysis.analyze).not.toHaveBeenCalled();
   });
 
-  it('确认完成时清空状态并交回 analyze', async () => {
+  it('确认完成且分析成功后保留完成态并交回 analyze', async () => {
     const { service, deps } = create({
       uiFlow: {
+        initialState: vi.fn(),
         advance: vi.fn().mockReturnValue({
           state: {
             stage: 'completed',
@@ -79,6 +85,13 @@ describe('ConversationInteractionService', () => {
           },
           response: { message: '已提交', components: [] },
         }),
+        afterAnalysisResponse: vi.fn().mockReturnValue({
+          message: '需求分析已完成',
+          components: [{ type: 'action_buttons', id: 'a', buttons: [] }],
+        }),
+      },
+      advancedAnalysis: {
+        analyze: vi.fn().mockResolvedValue({ status: 'completed' }),
       },
     });
 
@@ -88,9 +101,13 @@ describe('ConversationInteractionService', () => {
       confirmed: true,
     });
 
+    // 完成态必须保留：清空会让报告后的「查看列表 / 评审通过」变成 400。
     expect(deps.conversationService.setInteractionState).toHaveBeenCalledWith(
       'c1',
-      null,
+      expect.objectContaining({
+        stage: 'completed',
+        completedPhase: 'review',
+      }),
     );
     expect(deps.advancedAnalysis.analyze).toHaveBeenCalledTimes(1);
     // 交回分析的是「拼装后的收集信息」，而非原始点击
@@ -165,7 +182,7 @@ describe('ConversationInteractionService', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
-  it('完成回填分析若再次需要澄清，重新初始化状态（避免新卡片点不动）', async () => {
+  it('完成回填分析若再次需要澄清，切到纯文本补充而不是重新填表', async () => {
     const { service, deps } = create({
       uiFlow: {
         initialState: vi.fn().mockReturnValue({ stage: 'idle' }),
@@ -187,7 +204,55 @@ describe('ConversationInteractionService', () => {
 
     expect(deps.conversationService.setInteractionState).toHaveBeenCalledWith(
       'c1',
-      { stage: 'idle' },
+      expect.objectContaining({ stage: 'awaiting_supplement' }),
+    );
+  });
+
+  it('纯文本补充模式下再次澄清：保持补充态，不重置为 idle', async () => {
+    const { service, deps } = create();
+
+    const previous = {
+      stage: 'awaiting_supplement' as const,
+      details: { title: 'X' },
+    };
+    await service.syncInteractionState(
+      'c1',
+      { status: 'need_clarification' } as never,
+      previous,
+    );
+
+    expect(deps.conversationService.setInteractionState).toHaveBeenCalledWith(
+      'c1',
+      previous,
+    );
+  });
+
+  it('纯文本补充模式下分析成功：推进到评审并追加后续动作消息', async () => {
+    const { service, deps } = create();
+
+    const previous = {
+      stage: 'awaiting_supplement' as const,
+      details: { title: 'X' },
+    };
+    await service.syncInteractionState(
+      'c1',
+      { status: 'completed' } as never,
+      previous,
+    );
+
+    expect(deps.conversationService.setInteractionState).toHaveBeenCalledWith(
+      'c1',
+      expect.objectContaining({
+        stage: 'completed',
+        completedPhase: 'review',
+      }),
+    );
+    // 报告之后追加一条带组件的完成消息，前端才会把按钮设为可交互。
+    expect(deps.messageService.addMessage).toHaveBeenCalledWith(
+      'c1',
+      'ASSISTANT',
+      '分析已完成',
+      expect.anything(),
     );
   });
 });

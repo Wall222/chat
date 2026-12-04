@@ -41,16 +41,58 @@ export class ConversationInteractionService {
   ) {}
 
   /**
-   * 依据一轮多 Agent 结果同步交互状态：
-   *   - 需要澄清 → 置为初始状态（idle，等用户选择需求类型），供后续组件操作推进；
-   *   - 其它结果（普通回复/报告）→ 清空可能残留的流程状态，避免「悬挂流程」：
-   *     否则用户中途直接发消息拿到报告后，旧状态会一直挂在会话上，旧组件又被前端禁用，
-   *     导致该会话的交互永远无法收敛。
+   * 依据一轮多 Agent 结果同步交互状态。
+   *
+   * 三种情况：
+   *   1. 之前处于「纯文本补充」阶段（awaiting_supplement）：
+   *      - 仍需要澄清 → 保持该状态，用户继续在输入框补充，不再重新选类型/填表；
+   *      - 分析成功 → 保留已填信息并推进到需求评审，同时补一条带后续动作的消息；
+   *      - 分析失败 → 也保持补充态，允许用户换种说法重试。
+   *   2. 普通聊天且需要澄清 → 置为初始状态（idle，等用户选择需求类型）。
+   *   3. 其它结果 → 清空可能残留的流程状态，避免「悬挂流程」。
+   *
+   * @param previousState 本轮聊天开始前的交互状态；用于识别「纯文本补充」场景。
    */
   async syncInteractionState(
     conversationId: string,
     result: AdvancedAnalysisResult,
+    previousState: UIFlowState | null = null,
   ): Promise<void> {
+    if (previousState?.stage === 'awaiting_supplement') {
+      if (result.status === 'completed') {
+        const completedState: UIFlowState = {
+          ...previousState,
+          stage: 'completed',
+          completedPhase: 'review',
+        };
+        await this.conversationService.setInteractionState(
+          conversationId,
+          completedState,
+        );
+
+        // 报告已由 analyze 写入；这里追加一条进度条 + 后续动作，
+        // 保证它是最后一条 assistant 消息，前端才会允许点击。
+        const completion = this.uiFlow.afterAnalysisResponse(
+          completedState,
+          'completed',
+        );
+        await this.messageService.addMessage(
+          conversationId,
+          MessageRole.ASSISTANT,
+          completion.message,
+          { components: completion.components } as unknown as Prisma.InputJsonValue,
+        );
+        return;
+      }
+
+      // 仍然澄清不足或分析失败：留在补充态，用户可以继续在输入框补充。
+      await this.conversationService.setInteractionState(
+        conversationId,
+        previousState,
+      );
+      return;
+    }
+
     if (result.status === 'need_clarification') {
       await this.conversationService.setInteractionState(
         conversationId,
@@ -62,11 +104,29 @@ export class ConversationInteractionService {
     await this.conversationService.setInteractionState(conversationId, null);
   }
 
+  /** 当前是否处于「纯文本补充」阶段（表单已填过，只需补话）。 */
+  isAwaitingSupplement(state: UIFlowState | null): boolean {
+    return state?.stage === 'awaiting_supplement';
+  }
+
+  /**
+   * 把「已填写的表单信息 + 本轮补充文本」拼成分析输入。
+   *
+   * 为什么要带上前面的表单信息？
+   *   多 Agent 的输入是文本，结构化详情只存在于 interactionState；
+   *   不拼进去，模型会以为用户只说了这一句补充，丢失标题/优先级/描述等上下文。
+   */
+  buildSupplementInput(state: UIFlowState, supplement: string): string {
+    return [buildCollectedInput(state), '', '补充说明：', supplement].join(
+      '\n',
+    );
+  }
+
   /**
    * 处理一次组件操作：读取状态 → 推进 → 落库 → 写出消息。
    *
    * 流程完成（用户确认提交）时把收集到的信息交回多 Agent 出报告，并用分析结果
-   * 再次同步状态（若分析仍需要澄清，会重新初始化为 idle，保证新渲染的卡片可点）。
+   * 同步状态（若分析仍需要澄清，会切到 awaiting_supplement，用户只需在输入框补充）。
    * 返回该会话最新的完整消息列表，前端直接替换即可（组件随 metadata 一并更新）。
    */
   async handleAction(
@@ -85,7 +145,8 @@ export class ConversationInteractionService {
       );
     }
 
-    const { state: nextState, response } = this.advanceOrReject(state, action);
+    const step = this.advanceOrReject(state, action);
+    const nextState = step.state;
 
     // 先把用户的操作回显成一条消息，保持「用户 → 助手」的因果顺序。
     await this.messageService.addMessage(
@@ -93,26 +154,65 @@ export class ConversationInteractionService {
       MessageRole.USER,
       describeAction(action),
     );
-    await this.messageService.addMessage(
-      conversationId,
-      MessageRole.ASSISTANT,
-      response.message,
-      response.components.length > 0
-        ? ({
-            components: response.components,
-          } as unknown as Prisma.InputJsonValue)
-        : undefined,
-    );
 
     if (isConfirmed(action) && nextState.stage === 'completed') {
       // 流程走完：把收集到的结构化信息拼成输入交回多 Agent 出报告。
+      // analyze 自己会把「拼装后的用户输入」与「报告 / 澄清问题」写进消息表，
+      // 因此这里不再提前写一条「正在分析」的 assistant 消息。
       const analysis = await this.advancedAnalysis.analyze(
         userId,
         conversationId,
         buildCollectedInput(nextState),
+        // 表单已经收过一次：如果仍被闸门打回，不再下发选择卡，
+        // 而是引导用户直接在输入框补充（见下方 awaiting_supplement 状态）。
+        { suppressClarificationComponents: true },
       );
-      await this.syncInteractionState(conversationId, analysis);
+
+      if (analysis.status === 'need_clarification') {
+        // 澄清闸门打回：保留已收集的类型与详情，只把阶段切到「纯文本补充」。
+        // 这样用户第二次只需要在输入框补话，不会又被要求选类型、填优先级/日期等。
+        await this.conversationService.setInteractionState(conversationId, {
+          ...nextState,
+          stage: 'awaiting_supplement',
+        });
+      } else {
+        // 分析成功 → 自动推进到需求评审；失败 → 停在需求分析，等待人工复核。
+        // 关键点：完成态要**保留在会话上**，否则报告后的「查看列表 / 评审通过」
+        // 会被状态机判定为过期操作而返回 400。
+        const completedState: UIFlowState =
+          analysis.status === 'completed'
+            ? { ...nextState, stage: 'completed', completedPhase: 'review' }
+            : { ...nextState, stage: 'completed' };
+
+        await this.conversationService.setInteractionState(
+          conversationId,
+          completedState,
+        );
+
+        // 报告是 analyze 写入的；这里再追加一条「进度条 + 后续动作」，
+        // 保证它是最后一条 assistant 消息，前端才会把按钮设为可交互。
+        const completion = this.uiFlow.afterAnalysisResponse(
+          completedState,
+          analysis.status === 'completed' ? 'completed' : 'failed',
+        );
+        await this.messageService.addMessage(
+          conversationId,
+          MessageRole.ASSISTANT,
+          completion.message,
+          { components: completion.components } as unknown as Prisma.InputJsonValue,
+        );
+      }
     } else {
+      await this.messageService.addMessage(
+        conversationId,
+        MessageRole.ASSISTANT,
+        step.response.message,
+        step.response.components.length > 0
+          ? ({
+              components: step.response.components,
+            } as unknown as Prisma.InputJsonValue)
+          : undefined,
+      );
       await this.conversationService.setInteractionState(
         conversationId,
         nextState,

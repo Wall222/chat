@@ -335,7 +335,7 @@ describe('RequirementAnalysisGraph', () => {
     expect(output.summary).toBe(invokeReply);
   });
 
-  it('流式输出：analyze 只推送最终报告，refine 前发送 reset', async () => {
+  it('流式输出：analyze 只推送最终报告，中间草稿不推送', async () => {
     const { agents } = createFakeAgents();
     const { model, handlerInvoke, streamInvoke } = createFakeModel({
       intent: 'analyze',
@@ -346,16 +346,12 @@ describe('RequirementAnalysisGraph', () => {
     });
 
     const tokens: string[] = [];
-    let resetCount = 0;
 
     const graph = createAnalysisGraph({
       model,
       agents,
       stream: {
         onToken: (chunk) => tokens.push(chunk),
-        onReset: () => {
-          resetCount += 1;
-        },
       },
     });
 
@@ -365,10 +361,9 @@ describe('RequirementAnalysisGraph', () => {
 
     // 用 stream 产出的文本，而不是 invokeReply —— 证明真的走了流式路径。
     expect(state.summary).toBe(streamedReply);
-    // actor 一次 + refine 一次；refine 之前必须通知前端清空初版。
+    // actor 一次 + refine 一次：两次都在子图内部生成，但只有最终版对外输出。
     expect(streamInvoke).toHaveBeenCalledTimes(2);
-    expect(resetCount).toBe(1);
-    expect(tokens.join('')).toBe(`${streamedReply}${streamedReply}`);
+    expect(tokens.join('')).toBe(streamedReply);
     // 流式模式下不再调用 invoke 生成报告。
     expect(handlerInvoke).not.toHaveBeenCalled();
   });
