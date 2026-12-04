@@ -1,0 +1,203 @@
+// Prisma Schema —— 数据模型定义的唯一事实来源（Single Source of Truth）。
+// prisma generate / prisma migrate 都以本文件为输入：前者生成类型安全的 Client，
+// 后者把模型差异编译成 SQL 迁移。
+//
+// 注意：Prisma 7 不再在 datasource 中写 url，连接串统一在 prisma.config.ts 中配置。
+
+generator client {
+  // Prisma 7 推荐的新一代 provider（无 Rust 引擎、ESM 优先、包体更小）。
+  // 它不再把产物写进 node_modules，因此 output 是必填项。
+  provider = "prisma-client"
+  // 生成到 src 目录内部：这样 tsconfig 的 rootDir(src) 才能覆盖它，
+  // vitest / nest build 也能像处理普通源码一样处理生成产物。
+  output   = "../src/generated/prisma"
+
+  // pgvector 属于 PostgreSQL 扩展，启用该预览特性后
+  // datasource 才能声明 extensions = [vector]。
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider = "postgresql"
+  // 声明需要数据库安装的扩展。声明后 Prisma 会在迁移中负责 CREATE EXTENSION，
+  // 这样 document_chunks.embedding 的 vector 类型才有定义。
+  extensions = [vector]
+}
+
+// ---------------------------------------------------------------------------
+// 枚举
+// ---------------------------------------------------------------------------
+
+// 会话中消息的发送方。用枚举而不是裸字符串，是为了让数据库层就拦住非法角色，
+// 同时让生成的 TS 类型收敛为字面量联合类型（编译期即可提示拼写错误）。
+enum MessageRole {
+  USER
+  ASSISTANT
+}
+
+// 异步任务的生命周期状态。小写是为了和前端/契约层 JSON 中的取值保持一致，
+// 避免出现 "PENDING" 与 "pending" 两种写法在前后端来回转换。
+enum TaskStatus {
+  pending
+  processing
+  done
+  error
+}
+
+// ---------------------------------------------------------------------------
+// 模型
+// ---------------------------------------------------------------------------
+
+// 用户表。
+// 只保留「能用」所需的最小字段：登录名 + 密码哈希。
+// 为什么存 passwordHash 而不是 password？
+// 数据库一旦泄露，明文密码等于把用户在其它站点的账号一起交出去；
+// 哈希（且加盐）后，攻击者无法直接还原出原始密码。
+model User {
+  id           String   @id @default(uuid())
+  username     String   @unique
+  // scrypt 派生结果，格式为 "salt:derivedKey"（详见 user.service.ts 的说明）。
+  passwordHash String
+  createdAt    DateTime @default(now())
+
+  @@map("users")
+}
+
+// 对话（会话）主表。
+// userId 指向 users.id，但**刻意不加外键**：
+// 会话/消息/文档等表都只是「按用户隔离数据」，归属校验在应用层完成；
+// 不建外键可以让这些表独立演进（例如将来接入外部 SSO 用户体系），
+// 也避免删除用户时被动级联清空业务数据。
+model Conversation {
+  id        String   @id @default(uuid())
+  userId    String
+  title     String
+  createdAt DateTime @default(now())
+  // @updatedAt 由 Prisma 在每次写入时自动维护，无需业务代码手动赋值。
+  updatedAt DateTime @updatedAt
+
+  // 当前进行中的「会话内 AI 交互」流程状态（见 conversation-interaction.service.ts）。
+  // 用可空 Json 而非独立表：一个会话至多一条进行中的流程（1:1），无需 join。
+  // 结构：{ stage, requirementType?, requirementTypeLabel?, details? }；无流程时为数据库 NULL。
+  interactionState Json?
+
+  // 一对多：删除会话时消息一并清理（在数据库层通过外键 ON DELETE CASCADE 实现）。
+  messages Message[]
+
+  // 数据库物理表名使用下划线风格，与前端/契约层的命名习惯保持一致。
+  @@map("conversations")
+}
+
+// 消息表：一次对话中的每一条消息（用户提问 / 助手回答）。
+model Message {
+  id             String       @id @default(uuid())
+  conversationId String
+  role           MessageRole
+  content        String
+  // 可选的结构化附加信息（如 token 用量、引用的文档分片、工具调用轨迹等）。
+  // 用 Json 而不是字符串，是为了让数据库保留可查询的 JSON 结构。
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  // 高频查询场景是「按会话拉取消息」，因此给外键建索引。
+  @@index([conversationId])
+  @@map("messages")
+}
+
+// 文档表：记录被上传的原始文件及其处理进度。
+model Document {
+  id          String   @id @default(uuid())
+  userId      String
+  filename    String
+  mimeType    String
+  // 文件字节数。用 Int 而非 BigInt 是为了让客户端侧拿到 number，便于直接参与前端计算。
+  size        Int
+  // 文件在存储介质中的位置。本地存储时是磁盘路径，未来接入对象存储时可换成 object key。
+  filePath    String?
+  // 存储后端类型，默认本地。用字符串而非枚举，是为了后续新增 OSS/S3 时不必改数据库类型。
+  storageType String   @default("local")
+  // 处理状态（pending → 切分 → 向量化 → 完成）。
+  status      String   @default("pending")
+  // 冗余的分片数量：列表页展示时无需再去 COUNT 子表，属读多写少场景下的常见取舍。
+  chunkCount  Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  chunks DocumentChunk[]
+
+  @@map("documents")
+}
+
+// 文档分片表：RAG 检索的最小单位，每行携带一段文本与其向量表示。
+model DocumentChunk {
+  id         String   @id @default(uuid())
+  documentId String
+  content    String
+  // 分片在原文档中的顺序，用于溯源时还原上下文。
+  chunkIndex Int
+  // 中文 bigram 词法文本（空格分隔），供 to_tsvector('simple', ...) + GIN 索引使用。
+  // 与查询端共用 lexical-tokenizer，保证入库/召回口径一致。
+  lexicalText    String?
+  // 词法算法版本；回填任务与「是否允许默认启用 hybrid」都以它为准。
+  lexicalVersion String?
+  // 从正文提取的完整编号（如 REQ-2026-001），用于精确召回；GIN 数组索引在 SQL 迁移中维护。
+  exactTokens    String[] @default([])
+  // pgvector 的 vector 类型。Prisma 目前无法原生表达该类型，
+  // 因此用 Unsupported() 声明：Prisma 会选择性地「忽略」它（不参与类型生成与普通查询），
+  // 实际读写需要走 $queryRaw / $executeRaw 的原生 SQL。
+  // 维度不在 Schema 中写死，便于后续更换不同维度的 embedding 模型。
+  embedding  Unsupported("vector")
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId])
+  @@map("document_chunks")
+}
+
+// 任务事件表：面向用户的异步任务进度/结果通知（如「文档解析完成」「分析失败」）。
+model TaskEvent {
+  id        String     @id @default(uuid())
+  userId    String
+  // taskType + taskId 一起标识「哪类任务的哪一个实例」，例如 (document_ingest, doc-uuid)。
+  taskType  String
+  taskId    String
+  status    TaskStatus
+  // 供人阅读的描述信息（成功摘要或错误原因）。
+  message   String?
+  // 结构化的补充数据，便于前端按需渲染进度条、重试按钮等。
+  metadata  Json?
+  createdAt DateTime   @default(now())
+  // 已读时间：为 null 表示未读，前端据此计算未读角标。
+  readAt    DateTime?
+
+  // 典型查询是「某用户的未读事件」，因此按 userId 建索引。
+  @@index([userId])
+  @@map("task_events")
+}
+
+// 分析运行记录表：每次多 Agent 分析的「事后可回放」快照。
+// 只存运行元数据与步骤轨迹，不存用户原文 / 完整报告，避免把业务内容
+// 复制进审计表扩大泄露面；需要正文时仍从 messages 表读取。
+model AnalysisRun {
+  id             String   @id @default(uuid())
+  conversationId String
+  userId         String
+  // completed / need_clarification / failed
+  status         String
+  // analyze / query / chat；分类未完成时为空。
+  intent         String?
+  // manual_review / internal_react / null
+  fallback       String?
+  errorCode      String?
+  errorMessage   String?
+  // 节点级步骤轨迹：agent / status / durationMs / error。
+  steps          Json?
+  durationMs     Int
+  createdAt      DateTime @default(now())
+
+  // 会话回放按 conversationId 查；用户维度审计按 userId 查。
+  @@index([conversationId])
+  @@index([userId])
+  @@map("analysis_runs")
+}
